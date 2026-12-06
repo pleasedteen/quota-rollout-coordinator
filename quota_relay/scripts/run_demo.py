@@ -1,15 +1,20 @@
 #!/usr/bin/env python3
 """One-command local verification for the quota release system.
 
-Brings up a real coordinator + 3 execution services as independent OS
-processes (each with its own SQLite database), then drives four scenarios:
+Brings up a real coordinator + execution services as independent OS
+processes (each with its own SQLite database), then drives five scenarios:
 
   1. normal batched release with jobs occupying slots;
   2. coordinator crash mid-release  -> services keep working, handovers resume;
   3. service crash                  -> local slot/job state resumes on restart;
-  4. pause/resume and rollback      -> released slots settle, quota restored.
+  4. same-batch bypass              -> a surrender waiting on unfinished work is
+                                       overtaken by a disjoint transfer, while
+                                       shared-service transfers keep plan order;
+                                       coordinator and the waiting donor both
+                                       restart mid-wait and the batch resumes;
+  5. pause/resume and rollback      -> released slots settle, quota restored.
 
-Everything runs against the live HTTP APIs. Total wall time is ~55-70s,
+Everything runs against the live HTTP APIs. Total wall time is ~35-40s,
 inside the required 80s budget.
 """
 from __future__ import annotations
@@ -35,6 +40,7 @@ SERVICES = [
     ("svc-b", 8202),
     ("svc-c", 8203),
 ]
+PORTS = {"svc-a": 8201, "svc-b": 8202, "svc-c": 8203, "svc-d": 8204}
 
 checks: list[tuple[str, bool, str]] = []
 procs: dict[str, subprocess.Popen] = {}
@@ -146,18 +152,33 @@ def owners_of(st: dict) -> dict:
     return {s["name"]: s["actual_quota"] for s in st["services"]}
 
 
+def transfers_by_seq(st: dict) -> list:
+    return sorted(st["transfers"], key=lambda t: t["seq"])
+
+
+def wait_local_quota(expect: dict, timeout: float = 10.0) -> None:
+    """Wait until the named services locally hold exactly these quotas."""
+    deadline = time.time() + timeout
+    local = {}
+    while time.time() < deadline:
+        try:
+            local = {name: svc_status(PORTS[name])["actual_quota"]
+                     for name in expect}
+        except Exception:
+            time.sleep(0.3)
+            continue
+        if all(local.get(k) == v for k, v in expect.items()):
+            return
+        time.sleep(0.3)
+    raise AssertionError(f"services never reconciled {expect}, last={local}")
+
+
 def reset_quota(client: CoordinatorClient, assignment: dict,
                 expect_local: dict, timeout: float = 10.0) -> None:
     """Reset release state, assign quota and wait for all services to reconcile."""
     client.reset()
     client.assign_quota(assignment)
-    deadline = time.time() + timeout
-    while time.time() < deadline:
-        local = {name: svc_status(port)["actual_quota"] for name, port in SERVICES}
-        if local == expect_local:
-            return
-        time.sleep(0.3)
-    raise AssertionError(f"services never reconciled {expect_local}, last={local}")
+    wait_local_quota(expect_local, timeout)
 
 
 def cleanup() -> None:
@@ -320,8 +341,118 @@ def main() -> int:
           next(s for s in client.status()["services"]
                if s["name"] == "svc-b")["online"])
 
-    # --------------------------------------------- 5. pause / resume semantics
-    section("5. pause: only already-released slots settle; other moves wait")
+    # -------------------- 5. same-batch bypass while one surrender waits
+    section("5. same-batch bypass: disjoint handover settles around a waiting one")
+    # a fourth service joins so the batch can hold two disjoint transfers
+    start_service("svc-d", 8204)
+    deadline = time.time() + 8
+    while time.time() < deadline:
+        if any(s["name"] == "svc-d" for s in client.status()["services"]):
+            break
+        time.sleep(0.2)
+    check("svc-d joined the cluster",
+          any(s["name"] == "svc-d" for s in client.status()["services"]))
+    client.reset()
+    client.assign_quota({"svc-a": 4, "svc-b": 3, "svc-c": 3, "svc-d": 2})
+    wait_local_quota({"svc-a": 4, "svc-b": 3, "svc-c": 3, "svc-d": 2})
+    check("quota rebalanced over 4 services, total still 12",
+          client.status()["total_quota"] == 12)
+    # every svc-a slot is held by unfinished work: its surrender must wait
+    blockers = [svc_job(8201, duration=30.0) for _ in range(4)]
+    check("svc-a fully occupied by unfinished work",
+          svc_status(8201)["available_for_jobs"] == 0)
+    client.submit_release("v2027.01-bypass", [
+        [{"from": "svc-a", "to": "svc-b", "amount": 1},   # T0: will wait
+         {"from": "svc-c", "to": "svc-d", "amount": 1},   # T1: disjoint -> bypass
+         {"from": "svc-b", "to": "svc-c", "amount": 1}],  # T2: shares svc-b -> waits
+        [{"from": "svc-a", "to": "svc-b", "amount": 1}],  # T3: next batch -> waits
+    ])
+    # unrelated capacity keeps accepting work while svc-a's surrender waits
+    try:
+        svc_job(8202, duration=1.0)
+        intake_ok = True
+    except ApiError:
+        intake_ok = False
+    check("other services keep accepting work while one surrender waits", intake_ok)
+    # watch the bypass settle while the first transfer is still waiting
+    obs, max_floating = None, 0
+    deadline = time.time() + 12
+    while time.time() < deadline:
+        st = client.status()
+        max_floating = max(max_floating, len(st["floating_slots"]))
+        ts = transfers_by_seq(st)
+        if len(ts) == 4 and ts[1]["state"] == "done":
+            obs = ts
+            break
+        time.sleep(0.2)
+    check("bypass: c->d settled while a->b still waiting on unfinished work",
+          obs is not None and obs[0]["state"] == "releasing",
+          f"states={[t['state'] for t in obs] if obs else None}")
+    if obs is None:
+        raise AssertionError("bypass transfer never settled")
+    check("shared-service transfer kept plan order (b->c not issued early)",
+          obs[2]["state"] == "pending")
+    check("next batch not started before batch 0 settles",
+          obs[3]["state"] == "pending")
+    check("at most one slot floating during bypass", max_floating <= 1,
+          f"max={max_floating}")
+    t0, t1, t2, t3 = (t["transfer_id"] for t in obs)
+
+    # recovery: the coordinator dies while the surrender is still waiting
+    stop("coordinator", hard=True)
+    time.sleep(0.5)
+    check("coordinator down while a surrender waits",
+          procs["coordinator"].poll() is not None)
+    try:
+        svc_job(8204, duration=1.0)
+        offline_ok = True
+    except ApiError:
+        offline_ok = False
+    check("services keep accepting work with the link broken", offline_ok)
+    print("  restarting coordinator; the waiting batch must resume as-is...")
+    start_coordinator()
+    if not wait_for(f"{COORD_URL}/status"):
+        print("coordinator failed to restart")
+        return 2
+    time.sleep(1.2)  # let every service re-sync
+    ts = transfers_by_seq(client.status())
+    check("waiting surrender still waiting after restart",
+          ts[0]["state"] == "releasing")
+    check("settled bypass transfer not surrendered again",
+          ts[1]["state"] == "done" and svc_status(8203)["actual_quota"] == 2,
+          f"svc-c quota={svc_status(8203)['actual_quota']}")
+
+    # recovery: the waiting donor itself restarts; jobs and directive survive
+    stop("svc-a", hard=True)
+    start_service("svc-a", 8201)
+    time.sleep(2.0)
+    st_a = svc_status(8201)
+    check("svc-a resumed with work still occupying its slots",
+          st_a["occupied"] == 4, f"occupied={st_a['occupied']}")
+    check("svc-a kept its pending release directive",
+          any(d["kind"] == "release" and d["state"] != "done"
+              for d in st_a["directives"]))
+
+    # the moment svc-a's work finishes, the freed slot goes to the handover
+    for job in blockers:
+        request("POST", "http://127.0.0.1:8201/jobs/complete",
+                {"job_id": job["job_id"]}, timeout=3)
+    st = wait_state(client, ("completed",), timeout=25)
+    final = owners_of(st)
+    check("release completes once the waiting donor frees slots",
+          st["release_state"] == "completed")
+    check("final quota svc-a=2 svc-b=4 svc-c=3 svc-d=3",
+          final == {"svc-a": 2, "svc-b": 4, "svc-c": 3, "svc-d": 3}, str(final))
+    check("total still 12 after bypassed handovers", sum(final.values()) == 12)
+    check("no slot left ownerless", st["floating_slots"] == [])
+    claimed = [e["detail"]["transfer_id"] for e in client.events(500)
+               if e["kind"] == "slot_claimed"]
+    order = [claimed.index(t) for t in (t1, t0, t2, t3)]
+    check("settlement order: bypass first, then freed donor, then plan order",
+          order == sorted(order), f"claim order indices={order}")
+
+    # --------------------------------------------- 6. pause / resume semantics
+    section("6. pause: only already-released slots settle; other moves wait")
     reset_quota(client, {"svc-a": 6, "svc-b": 4, "svc-c": 2},
                 {"svc-a": 6, "svc-b": 4, "svc-c": 2})
     # keep 5 of svc-a's 6 slots busy so only one idle slot can be handed over;
@@ -366,16 +497,16 @@ def main() -> int:
     final = owners_of(st)
     check("release completes after resume", st["release_state"] == "completed")
     check("post-resume quota svc-a=2 svc-b=6 svc-c=4",
-          final == {"svc-a": 2, "svc-b": 6, "svc-c": 4}, str(final))
+          final == {"svc-a": 2, "svc-b": 6, "svc-c": 4, "svc-d": 0}, str(final))
 
-    # ------------------------------------------------------- 6. rollback
-    section("6. rollback: every service returns to its pre-release quota")
+    # ------------------------------------------------------- 7. rollback
+    section("7. rollback: every service returns to its pre-release quota")
     client.rollback()
     st = wait_state(client, ("rolled_back",), timeout=25)
     final = owners_of(st)
     check("rollback finished", st["release_state"] == "rolled_back")
     check("quota restored to pre-release svc-a=6 svc-b=4 svc-c=2",
-          final == {"svc-a": 6, "svc-b": 4, "svc-c": 2}, str(final))
+          final == {"svc-a": 6, "svc-b": 4, "svc-c": 2, "svc-d": 0}, str(final))
     check("total preserved through rollback", sum(final.values()) == 12)
     check("rollback transfers recorded with is_rollback flag",
           all(t["is_rollback"] for t in st["transfers"]))

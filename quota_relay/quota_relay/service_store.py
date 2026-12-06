@@ -99,12 +99,16 @@ class ServiceStore:
 
         ``locked`` slots belong to release directives that have already been
         surrendered locally but are not yet confirmed settled; they must be
-        retained until the coordinator reports the transfer as done.
+        retained until the coordinator reports the transfer as done. They are
+        also excluded from re-insertion: while the ack is pending (e.g. the
+        coordinator asked us to retry because another slot is floating) the
+        coordinator still lists the slot as ours, but it is already promised
+        to a handover and must not become available for local jobs again.
         """
         with self._lock:
             local = {r["slot_id"] for r in
                      self._db.execute("SELECT slot_id FROM slots")}
-            for missing in authoritative - local:
+            for missing in authoritative - local - locked:
                 self._db.execute(
                     "INSERT OR IGNORE INTO slots(slot_id,status,grant_seq) "
                     "VALUES(?,'idle',NULL)", (missing,))

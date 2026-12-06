@@ -162,6 +162,87 @@ class CoordinatorTest(unittest.TestCase):
         self.assertEqual(st["batches"][0]["total"], 2)
         reopened.close()
 
+    # ------------------------------------------------ same-batch bypass
+    def _bypass_plan(self):
+        """Batch 0: a->b (will wait), c->d (disjoint), b->c (shares svc-b);
+        batch 1: a->b. svc-d starts with 0 slots, it only receives."""
+        self.c.register("svc-d", "http://x/svc-d")
+        self.c.submit_release("vB", [
+            [{"from": "svc-a", "to": "svc-b", "amount": 1},
+             {"from": "svc-c", "to": "svc-d", "amount": 1},
+             {"from": "svc-b", "to": "svc-c", "amount": 1}],
+            [{"from": "svc-a", "to": "svc-b", "amount": 1}],
+        ])
+
+    def _states_by_seq(self):
+        st = self.c.status()
+        return [t["state"] for t in sorted(st["transfers"], key=lambda t: t["seq"])]
+
+    def test_same_batch_bypass_and_shared_order(self):
+        self._bypass_plan()
+        # svc-a's surrender is issued but its slots stay busy: it never releases
+        d = self.c.pull_directives("svc-a")
+        self.assertEqual(len(d["releases"]), 1)
+        # the disjoint c->d transfer overtakes the waiting a->b one
+        tid_bypass = self._settle("svc-c", "svc-d")
+        self.assertNotEqual(tid_bypass, d["releases"][0]["transfer_id"])
+        self.assertEqual(self._states_by_seq(),
+                         ["releasing", "done", "pending", "pending"])
+        # b->c shares svc-b with the waiting transfer: plan order keeps it back
+        self.assertEqual(self.c.pull_directives("svc-b")["releases"], [])
+        # batch 1 stays closed while batch 0 is unfinished
+        self.assertEqual(
+            [r for r in self.c.pull_directives("svc-a")["releases"]
+             if r["transfer_id"] != d["releases"][0]["transfer_id"]], [])
+        # once the waiting donor frees a slot, the rest settles in order
+        self._settle("svc-a", "svc-b")
+        self._settle("svc-b", "svc-c")
+        self._settle("svc-a", "svc-b")
+        st = self.c.status()
+        self.assertEqual(st["release_state"], COMPLETED)
+        owners = {s["name"]: s["actual_quota"] for s in st["services"]}
+        self.assertEqual(owners, {"svc-a": 4, "svc-b": 5, "svc-c": 2, "svc-d": 1})
+        self.assertEqual(sum(owners.values()), 12)
+
+    def test_at_most_one_floating_slot_with_concurrent_releasing(self):
+        self.c.register("svc-d", "http://x/svc-d")
+        self.c.submit_release("v1", [
+            [{"from": "svc-a", "to": "svc-b", "amount": 1},
+             {"from": "svc-c", "to": "svc-d", "amount": 1}],
+        ])
+        t_a = self.c.pull_directives("svc-a")["releases"][0]["transfer_id"]
+        t_c = self.c.pull_directives("svc-c")["releases"][0]["transfer_id"]
+        # both directives are now live; the first surrender floats the slot
+        slot_c = self.c._db.execute(
+            "SELECT slot_id FROM slots WHERE owner='svc-c'").fetchall()[0]["slot_id"]
+        self.c.release_slot("svc-c", t_c, slot_c)
+        self.assertEqual(len(self.c.status()["floating_slots"]), 1)
+        # a second surrender while one slot is floating is refused and retried
+        slot_a = self.c._db.execute(
+            "SELECT slot_id FROM slots WHERE owner='svc-a'").fetchall()[0]["slot_id"]
+        with self.assertRaises(ApiError):
+            self.c.release_slot("svc-a", t_a, slot_a)
+        self.assertEqual(len(self.c.status()["floating_slots"]), 1)
+        # after the floating slot is claimed, the waiting surrender goes through
+        self.c.claim_slot("svc-d", t_c, slot_c)
+        self.c.release_slot("svc-a", t_a, slot_a)
+        self.c.claim_slot("svc-b", t_a, slot_a)
+        self.assertEqual(self.c.status()["release_state"], COMPLETED)
+
+    def test_bypass_state_survives_reopen_and_settled_not_reissued(self):
+        self._bypass_plan()
+        self.c.pull_directives("svc-a")          # a->b waits on busy donor
+        self._settle("svc-c", "svc-d")           # disjoint transfer bypasses
+        self.c.close()
+        reopened = CoordinatorStore(self.db)
+        self.assertEqual([t["state"] for t in sorted(
+            reopened.status()["transfers"], key=lambda t: t["seq"])],
+            ["releasing", "done", "pending", "pending"])
+        # the settled bypass transfer is never handed out again
+        self.assertEqual(reopened.pull_directives("svc-c")["releases"], [])
+        self.assertEqual(reopened.pull_directives("svc-d")["claims"], [])
+        reopened.close()
+
 
 class ServiceStoreTest(unittest.TestCase):
     def setUp(self):
@@ -217,6 +298,19 @@ class ServiceStoreTest(unittest.TestCase):
         self.assertEqual(self.s.status()["actual_quota"], 4)
         job = self.s.accept_job(duration=10)
         self.assertTrue(job["slot_id"])
+
+    def test_surrendered_slot_not_resurrected_by_reconcile(self):
+        self.s.upsert_directive("release", "t1", {"recipient": "svc-b", "amount": 1})
+        slot = self.s.surrender_one("t1")
+        self.assertIsNotNone(slot)
+        self.assertEqual(self.s.status()["actual_quota"], 2)
+        # the coordinator has not acked yet, so its authoritative set still
+        # contains the surrendered slot; the locked slot must stay out of the
+        # local idle pool instead of being resurrected for new jobs
+        authoritative = {"s0", "s1", "s2"}
+        self.s.reconcile_owned_slots(authoritative, locked={slot})
+        self.assertEqual(self.s.status()["actual_quota"], 2)
+        self.assertEqual(self.s.available_for_jobs(), 2)
 
 
 if __name__ == "__main__":

@@ -8,7 +8,12 @@ Invariants enforced here:
   * total cluster quota is fixed once assigned;
   * batches are strictly FIFO: a transfer in batch k+1 is never issued while
     batch k still has unfinished transfers;
-  * at most one slot globally is in-flight (released by donor, not yet claimed);
+  * within a batch, a surrender stuck waiting for the donor to finish work
+    (state ``releasing``) may be overtaken by a later transfer that shares no
+    service with it; transfers sharing a service always keep plan order;
+  * at most one slot globally is in-flight (released by donor, not yet
+    claimed); several ``releasing`` directives may coexist since their slots
+    still have owners;
   * paused releases only settle already-released slots, no new releases;
   * rollback rebuilds reverse batches from actually completed transfers.
 """
@@ -372,31 +377,35 @@ class CoordinatorStore:
                 )
             ]
             next_pending = self._db.execute(
-                "SELECT * FROM transfers WHERE state=? ORDER BY seq LIMIT 1",
-                (PENDING,),
+                "SELECT * FROM transfers WHERE state=? AND donor=? "
+                "ORDER BY seq LIMIT 1",
+                (PENDING, service),
             ).fetchone()
 
             if (
                 state == ACTIVE
                 and next_pending is not None
-                and next_pending["donor"] == service
-                and self._batch_unblocked(next_pending["batch_index"])
-                and not self._has_live_handover()
+                and not self._has_in_flight()
             ):
-                self._db.execute(
-                    "UPDATE transfers SET state=?,updated_at=? WHERE transfer_id=?",
-                    (RELEASING, time.time(), next_pending["transfer_id"]),
-                )
-                self._event("release_directive", {
-                    "transfer_id": next_pending["transfer_id"],
-                    "donor": service,
-                    "recipient": next_pending["recipient"],
-                })
-                releases.append({
-                    "transfer_id": next_pending["transfer_id"],
-                    "recipient": next_pending["recipient"],
-                    "amount": next_pending["amount"],
-                })
+                bypassed = self._bypass_blockers(next_pending)
+                if bypassed is not None:
+                    self._db.execute(
+                        "UPDATE transfers SET state=?,updated_at=? WHERE transfer_id=?",
+                        (RELEASING, time.time(), next_pending["transfer_id"]),
+                    )
+                    detail = {
+                        "transfer_id": next_pending["transfer_id"],
+                        "donor": service,
+                        "recipient": next_pending["recipient"],
+                    }
+                    if bypassed:
+                        detail["bypassed"] = bypassed
+                    self._event("release_directive", detail)
+                    releases.append({
+                        "transfer_id": next_pending["transfer_id"],
+                        "recipient": next_pending["recipient"],
+                        "amount": next_pending["amount"],
+                    })
 
             granted_slots = [
                 r["slot_id"] for r in self._db.execute(
@@ -423,12 +432,41 @@ class CoordinatorStore:
                 "settled": settled,
             }
 
-    def _has_live_handover(self) -> bool:
+    def _has_in_flight(self) -> bool:
+        """True while a slot is ownerless (surrendered, not yet claimed)."""
         row = self._db.execute(
-            "SELECT COUNT(*) c FROM transfers WHERE state IN (?,?)",
-            (RELEASING, IN_FLIGHT),
+            "SELECT COUNT(*) c FROM transfers WHERE state=?", (IN_FLIGHT,)
         ).fetchone()
         return row["c"] > 0
+
+    def _bypass_blockers(self, t: sqlite3.Row) -> Optional[list[str]]:
+        """Decide whether pending transfer ``t`` may be issued now.
+
+        Returns ``None`` when ``t`` must keep waiting, otherwise the ids of
+        the earlier same-batch transfers it overtakes (empty list when ``t``
+        is simply at the head of the queue). A transfer may overtake an
+        earlier one only when the earlier one is stuck in ``releasing`` —
+        its donor's slots are all held by unfinished work — and the two
+        share neither donor nor recipient. Transfers sharing a service keep
+        plan order, and a batch never starts before the previous one fully
+        settles.
+        """
+        if not self._batch_unblocked(t["batch_index"]):
+            return None
+        rows = self._db.execute(
+            "SELECT transfer_id,donor,recipient,state FROM transfers "
+            "WHERE batch_index=? AND seq<? AND state!=? ORDER BY seq",
+            (t["batch_index"], t["seq"], DONE),
+        ).fetchall()
+        mine = {t["donor"], t["recipient"]}
+        bypassed: list[str] = []
+        for r in rows:
+            if r["state"] != RELEASING:
+                return None  # earlier transfer not yet waiting on a busy donor
+            if {r["donor"], r["recipient"]} & mine:
+                return None  # shared service: plan order still applies
+            bypassed.append(r["transfer_id"])
+        return bypassed
 
     def _batch_unblocked(self, batch_index: int) -> bool:
         row = self._db.execute(
@@ -456,14 +494,16 @@ class CoordinatorStore:
             ).fetchone()
             if owner is None or owner["owner"] != service:
                 raise ApiError(f"slot {slot_id} not owned by {service}")
-            # global at-most-one-in-flight guard, excluding this transfer itself
+            # global at-most-one-floating-slot guard, excluding this transfer
+            # itself; other ``releasing`` directives are fine because their
+            # slots still belong to their donors
             others = self._db.execute(
                 "SELECT COUNT(*) c FROM transfers "
-                "WHERE state IN (?,?) AND transfer_id!=?",
-                (RELEASING, IN_FLIGHT, transfer_id),
+                "WHERE state=? AND transfer_id!=?",
+                (IN_FLIGHT, transfer_id),
             ).fetchone()["c"]
             if others:
-                raise ApiError("another handover is already in progress")
+                raise ApiError("another slot is already floating")
             self._db.execute("DELETE FROM slots WHERE slot_id=?", (slot_id,))
             self._db.execute(
                 "UPDATE transfers SET state=?,slot_id=?,updated_at=? WHERE transfer_id=?",
