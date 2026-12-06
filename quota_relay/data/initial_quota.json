@@ -1,0 +1,16 @@
+{
+  "cluster": {
+    "coordinator": {"host": "127.0.0.1", "port": 8100},
+    "services": [
+      {"name": "svc-a", "port": 8201},
+      {"name": "svc-b", "port": 8202},
+      {"name": "svc-c", "port": 8203}
+    ]
+  },
+  "assignment": {
+    "svc-a": 6,
+    "svc-b": 4,
+    "svc-c": 2
+  },
+  "_comment": "fixed cluster total = 12 slots"
+}

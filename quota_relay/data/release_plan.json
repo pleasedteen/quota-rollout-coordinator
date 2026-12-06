@@ -1,0 +1,16 @@
+{
+  "version": "v2026.12",
+  "batches": [
+    [
+      {"from": "svc-a", "to": "svc-b", "amount": 2}
+    ],
+    [
+      {"from": "svc-a", "to": "svc-c", "amount": 1},
+      {"from": "svc-b", "to": "svc-c", "amount": 1}
+    ],
+    [
+      {"from": "svc-b", "to": "svc-a", "amount": 1}
+    ]
+  ],
+  "_comment": "batch N only starts after every transfer of batch N-1 is settled"
+}

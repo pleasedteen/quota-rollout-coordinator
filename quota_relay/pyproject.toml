@@ -1,0 +1,16 @@
+# Runtime dependencies: none beyond the Python standard library.
+# Tested with Python 3.11 (sqlite3, http.server, threading, urllib are all stdlib).
+# This file exists so the project is pip-installable and the requirement is explicit.
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "quota-relay"
+version = "1.0.0"
+description = "Concurrent quota release coordination with independently startable local execution services"
+requires-python = ">=3.10"
+dependencies = []
+
+[tool.setuptools]
+packages = ["quota_relay"]

@@ -1,0 +1,8 @@
+# Keep local runtime artifacts out of version control.
+runtime/
+__pycache__/
+*.pyc
+*.db
+*.db-wal
+*.db-shm
+.pytest_cache/
