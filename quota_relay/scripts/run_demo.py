@@ -9,8 +9,15 @@ processes (each with its own SQLite database), then drives four scenarios:
   3. service crash                  -> local slot/job state resumes on restart;
   4. pause/resume and rollback      -> released slots settle, quota restored.
 
-Everything runs against the live HTTP APIs. Total wall time is ~55-70s,
-inside the required 80s budget.
+It also measures the event-driven sync guarantees:
+  * background request budget: <= 2 requests per 10 s per service<->coordinator
+    pair while the link is stable and nothing changes (head donor busy);
+  * surrender latency: < 1 s from the moment a handover becomes possible
+    (turn reached with an idle slot, or a finished job freed one) to the
+    moment the surrender starts.
+
+Everything runs against the live HTTP APIs. Total wall time is ~40 s,
+inside the required 80 s budget.
 """
 from __future__ import annotations
 
@@ -83,9 +90,11 @@ def start_service(name: str, port: int) -> None:
 def _spawn(cmd: list[str], key: str, log_name: str) -> None:
     """Start a node, retrying briefly if the port is still being released."""
     log_fh = open(os.path.join(RUNTIME, log_name), "w")
+    env = dict(os.environ, PYTHONUNBUFFERED="1")  # logs survive hard kills
     last = None
     for _ in range(10):
-        p = subprocess.Popen(cmd, cwd=ROOT, stdout=log_fh, stderr=subprocess.STDOUT)
+        p = subprocess.Popen(cmd, cwd=ROOT, stdout=log_fh,
+                             stderr=subprocess.STDOUT, env=env)
         time.sleep(0.4)
         if p.poll() is None:
             procs[key] = p
@@ -140,6 +149,23 @@ def svc_status(port: int) -> dict:
 def svc_job(port: int, duration: float) -> dict:
     return request("POST", f"http://127.0.0.1:{port}/jobs",
                    {"duration": duration}, timeout=3)
+
+
+def request_stats() -> dict:
+    return request("GET", f"{COORD_URL}/admin/request_stats", timeout=3)
+
+
+def handover_event_ts(client: CoordinatorClient) -> tuple[dict, dict]:
+    """transfer_id -> timestamp of its release_directive / slot_released event."""
+    directive_ts: dict[str, float] = {}
+    released_ts: dict[str, float] = {}
+    for e in client.events(500):
+        detail = e["detail"]
+        if e["kind"] == "release_directive":
+            directive_ts[detail["transfer_id"]] = e["ts"]
+        elif e["kind"] == "slot_released":
+            released_ts[detail["transfer_id"]] = e["ts"]
+    return directive_ts, released_ts
 
 
 def owners_of(st: dict) -> dict:
@@ -237,6 +263,18 @@ def main() -> int:
     check("no slot left ownerless", st["floating_slots"] == [])
     check("no handover in flight", st["in_flight"] == [])
 
+    # surrender latency: directive issued (turn reached, donor already has an
+    # idle slot) -> surrender confirmed by the coordinator
+    directive_ts, released_ts = handover_event_ts(client)
+    latencies = [(tid, released_ts[tid] - directive_ts[tid])
+                 for tid in directive_ts if tid in released_ts]
+    worst = max((lat for _, lat in latencies), default=float("inf"))
+    print("  surrender latency per handover (turn reached -> release ack): "
+          + ", ".join(f"{lat * 1000:.0f}ms" for _, lat in latencies))
+    check("surrender starts within 1s when the turn arrives with an idle slot",
+          bool(latencies) and worst < 1.0,
+          f"max={worst:.3f}s over {len(latencies)} handovers")
+
     # ------------------------------------------ 3. coordinator crash recovery
     section("3. kill coordinator mid-release: services keep working on local state")
     # fresh release plan for the recovery demo
@@ -265,6 +303,28 @@ def main() -> int:
           mid["release_state"] == "active"
           and 0 < sum(b["done"] for b in mid["batches"])
           < sum(b["total"] for b in mid["batches"]))
+
+    # ---- stable-link request budget -------------------------------------
+    # svc-a's 4 remaining slots are all held by long jobs and one release
+    # directive is waiting on them: the head-of-queue donor is genuinely
+    # busy, yet the link is healthy and nothing changes for 10 s.
+    check("head-of-queue donor genuinely busy (0 idle, 1 directive waiting)",
+          svc_status(8201)["idle"] == 0 and len(mid["in_flight"]) == 1,
+          f"idle={svc_status(8201)['idle']} in_flight={len(mid['in_flight'])}")
+    print("  stable window: counting background requests for 10 s "
+          "(link healthy, no changes, head donor busy)...")
+    stats0 = request_stats()
+    time.sleep(10.0)
+    stats1 = request_stats()
+    budget_ok = True
+    for name, _port in SERVICES:
+        delta = stats1["totals"].get(name, 0) - stats0["totals"].get(name, 0)
+        budget_ok = budget_ok and 0 <= delta <= 2
+        print(f"    {name}: {delta} background request(s) in 10 s "
+              f"{stats1['per_service'].get(name, {})}")
+    check("each service <= 2 background requests per 10s while stable",
+          budget_ok)
+
     stop("coordinator", hard=True)
     time.sleep(0.5)
     check("coordinator process is down", procs["coordinator"].poll() is not None)
@@ -302,23 +362,70 @@ def main() -> int:
     check("total preserved across crash", sum(final.values()) == 12)
 
     # --------------------------------------------- 4. service crash recovery
-    section("4. kill and restart svc-b: its slots, jobs and handovers resume")
+    section("4. kill and restart svc-b mid-handover: directive, slots and jobs resume")
+    # fresh starting point (same quotas the recovery demo ended with)
+    reset_quota(client, {"svc-a": 3, "svc-b": 5, "svc-c": 4},
+                {"svc-a": 3, "svc-b": 5, "svc-c": 4})
+    # svc-b is the donor of a one-slot release, but all its slots are busy:
+    # the directive sits locally, waiting for a free slot
+    held_b = [svc_job(8202, duration=30.0) for _ in range(5)]
+    client.submit_release("v2026.15-svc-crash", [
+        [{"from": "svc-b", "to": "svc-c", "amount": 1}],
+    ])
+    deadline = time.time() + 10
+    while time.time() < deadline:
+        if any(d["kind"] == "release" and d["state"] == "pending"
+               for d in svc_status(8202)["directives"]):
+            break
+        time.sleep(0.2)
+    check("release directive reached the busy donor and waits for a free slot",
+          any(d["kind"] == "release" and d["state"] == "pending"
+              for d in svc_status(8202)["directives"]))
     before = svc_status(8202)
     stop("svc-b", hard=True)
     time.sleep(0.5)
     check("svc-b process is down", procs["svc-b"].poll() is not None)
+    stuck = client.status()
+    check("handover stays in flight while the donor is down",
+          stuck["release_state"] == "active" and len(stuck["in_flight"]) == 1)
+    # the rest of the cluster is unaffected: svc-a still takes local work
+    try:
+        svc_job(8201, duration=1.0)
+        peer_ok = True
+    except ApiError:
+        peer_ok = False
+    check("other services still accept work while a peer is down", peer_ok)
+
+    print("  restarting svc-b from its persisted database...")
     start_service("svc-b", 8202)
-    time.sleep(2.0)
-    after = svc_status(8202)
+    if not wait_for("http://127.0.0.1:8202/status"):
+        print("svc-b failed to restart")
+        return 2
+    after = {}
+    deadline = time.time() + 8
+    while time.time() < deadline:
+        after = svc_status(8202)
+        if after["actual_quota"] == before["actual_quota"]:
+            break
+        time.sleep(0.2)
     check("svc-b restored actual quota from local db",
           after["actual_quota"] == before["actual_quota"],
           f"{before['actual_quota']} -> {after['actual_quota']}")
-    check("svc-b job counts survived restart",
-          after["active_jobs"] + after["done_jobs"]
-          == before["active_jobs"] + before["done_jobs"])
+    check("svc-b jobs survived the restart", after["active_jobs"] == 5,
+          f"active={after['active_jobs']}")
     check("svc-b re-registered and is online",
           next(s for s in client.status()["services"]
                if s["name"] == "svc-b")["online"])
+    # free svc-b's slots: the waiting directive surrenders and settles
+    for job in held_b:
+        request("POST", "http://127.0.0.1:8202/jobs/complete",
+                {"job_id": job["job_id"]}, timeout=3)
+    st = wait_state(client, ("completed",), timeout=25)
+    final = owners_of(st)
+    check("handover resumes after the service restart and completes",
+          st["release_state"] == "completed")
+    check("quota correct after service recovery svc-a=3 svc-b=4 svc-c=5",
+          final == {"svc-a": 3, "svc-b": 4, "svc-c": 5}, str(final))
 
     # --------------------------------------------- 5. pause / resume semantics
     section("5. pause: only already-released slots settle; other moves wait")
@@ -347,6 +454,11 @@ def main() -> int:
     check("release is paused", paused["release_state"] == "paused")
     # make sure there is no already-released (in-flight) slot at this instant
     check("no handover in flight when pausing", paused["floating_slots"] == [])
+    # the next directive is already issued and waiting on the busy donor
+    waiting = [t for t in paused["in_flight"] if t["state"] == "releasing"]
+    check("one issued directive waits on the busy donor", len(waiting) == 1,
+          f"{[(t['transfer_id'], t['state']) for t in paused['in_flight']]}")
+    waiting_tid = waiting[0]["transfer_id"] if waiting else None
     time.sleep(3.0)
     during_pause = client.status()
     moved_during_pause = sum(b["done"] for b in during_pause["batches"]) \
@@ -357,16 +469,31 @@ def main() -> int:
     check("pause persists across a coordinator restart",
           _verify_pause_persists(client))
     # free the busy slots: complete those jobs locally, then resume the release
+    completed_ids = []
     for job in request("GET", "http://127.0.0.1:8201/jobs"):
         if job["state"] == "active":
             request("POST", "http://127.0.0.1:8201/jobs/complete",
                     {"job_id": job["job_id"]})
+            completed_ids.append(job["job_id"])
     client.resume()
     st = wait_state(client, ("completed",), timeout=25)
     final = owners_of(st)
     check("release completes after resume", st["release_state"] == "completed")
     check("post-resume quota svc-a=2 svc-b=6 svc-c=4",
           final == {"svc-a": 2, "svc-b": 6, "svc-c": 4}, str(final))
+
+    # surrender latency: first job completion freed a slot -> the directive
+    # waiting on the busy donor must start its surrender within 1 s
+    jobs = request("GET", "http://127.0.0.1:8201/jobs", timeout=3)
+    freed_at = min(j["done_at"] for j in jobs
+                   if j["job_id"] in completed_ids and j["done_at"])
+    _, released_ts = handover_event_ts(client)
+    free_lat = (released_ts.get(waiting_tid) - freed_at) \
+        if waiting_tid in released_ts else float("inf")
+    print(f"  surrender of the waiting directive started "
+          f"{free_lat * 1000:.0f}ms after a finished job freed a slot")
+    check("surrender starts within 1s after a job frees a slot",
+          free_lat < 1.0, f"{free_lat:.3f}s")
 
     # ------------------------------------------------------- 6. rollback
     section("6. rollback: every service returns to its pre-release quota")

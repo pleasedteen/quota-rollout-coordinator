@@ -1,8 +1,15 @@
 """Coordinator persistence and release state machine.
 
 All coordinator truth lives in one SQLite database (WAL mode). The node keeps
-no mutable state in memory, so restarting the coordinator process resumes
-exactly from the last committed transaction.
+no mutable business state in memory, so restarting the coordinator process
+resumes exactly from the last committed transaction.
+
+Services synchronize through change-driven long-polling instead of fixed
+interval polling: a ``/sync`` request is held until any state mutation bumps
+the in-memory change sequence (``_touch``) or the long-poll timeout elapses.
+Mutations also proactively advance the release state machine
+(``_maybe_advance``), so a donor learns about its turn within milliseconds of
+the previous handover settling.
 
 Invariants enforced here:
   * total cluster quota is fixed once assigned;
@@ -36,10 +43,21 @@ RELEASING = "releasing"  # directive given to donor, slot not yet surrendered
 IN_FLIGHT = "in_flight"  # donor surrendered, waiting for recipient claim
 DONE = "done"
 
+# How long a /sync long-poll is held when nothing changes. Steady state is
+# then one request per service per period: <= 2 requests per 10 s in both
+# directions (the coordinator never initiates requests of its own).
+LONG_POLL_TIMEOUT = 6.0
+
 
 class CoordinatorStore:
     def __init__(self, db_path: str):
         self._lock = threading.RLock()
+        # Change-notification machinery: every state mutation bumps _seq and
+        # wakes long-polling services waiting on the condition. _waiting holds
+        # the names of services with a currently-held /sync (used for liveness).
+        self._seq = 0
+        self._waiting: set[str] = set()
+        self._change = threading.Condition(self._lock)
         self._db = sqlite3.connect(db_path, check_same_thread=False, isolation_level=None)
         self._db.row_factory = sqlite3.Row
         self._db.execute("PRAGMA journal_mode=WAL")
@@ -112,6 +130,44 @@ class CoordinatorStore:
             (time.time(), kind, json.dumps(detail, ensure_ascii=False)),
         )
 
+    # ---------------------------------------------------- change notification
+    def _touch(self) -> None:
+        """Record a state change and wake every long-polling service.
+
+        Must be called with the lock held (every mutator here holds it).
+        """
+        self._seq += 1
+        self._change.notify_all()
+
+    def _maybe_advance(self) -> None:
+        """Promote the next pending transfer to RELEASING when the gates allow.
+
+        Called after every state change (and as a backstop on each sync), so a
+        donor is told about its turn the moment the previous handover settles
+        instead of waiting for its next poll. Advances at most one transfer:
+        the global at-most-one-live-handover guard is re-checked every time.
+        """
+        if self.release_state() != ACTIVE:
+            return
+        nxt = self._db.execute(
+            "SELECT * FROM transfers WHERE state=? ORDER BY seq LIMIT 1",
+            (PENDING,),
+        ).fetchone()
+        if nxt is None:
+            return
+        if not self._batch_unblocked(nxt["batch_index"]) or self._has_live_handover():
+            return
+        self._db.execute(
+            "UPDATE transfers SET state=?,updated_at=? WHERE transfer_id=?",
+            (RELEASING, time.time(), nxt["transfer_id"]),
+        )
+        self._event("release_directive", {
+            "transfer_id": nxt["transfer_id"],
+            "donor": nxt["donor"],
+            "recipient": nxt["recipient"],
+        })
+        self._touch()
+
     def release_state(self) -> str:
         return self._get_meta("release_state", IDLE)
 
@@ -176,6 +232,7 @@ class CoordinatorStore:
             if state == ROLLED_BACK:
                 self._set_meta("release_state", IDLE)
             self._event("initial_quota", {"assignment": assignment, "total": total})
+            self._touch()
             return {"total": total, "assignment": assignment}
 
     # ------------------------------------------------------------- release plan
@@ -193,6 +250,7 @@ class CoordinatorStore:
             self._set_meta("current_release", None)
             self._set_meta("rollback_mode", False)
             self._event("reset", {})
+            self._touch()
             return {"state": IDLE}
 
     def submit_release(self, version: str, batches: list[list[dict]]) -> dict:
@@ -260,6 +318,8 @@ class CoordinatorStore:
             self._set_meta("release_state", ACTIVE)
             self._event("release_submit",
                         {"release_id": release_id, "version": version, "batches": batches})
+            self._maybe_advance()
+            self._touch()
             return {"release_id": release_id, "version": version, "transfers": len(rows)}
 
     def pause(self) -> dict:
@@ -269,6 +329,7 @@ class CoordinatorStore:
                 raise ApiError(f"cannot pause in state {state}")
             self._set_meta("release_state", PAUSED)
             self._event("release_pause", {"release": self.current_release()["version"]})
+            self._touch()
             return {"state": PAUSED}
 
     def resume(self) -> dict:
@@ -278,6 +339,8 @@ class CoordinatorStore:
                 raise ApiError(f"cannot resume in state {state}")
             self._set_meta("release_state", ACTIVE)
             self._event("release_resume", {"release": self.current_release()["version"]})
+            self._maybe_advance()
+            self._touch()
             return {"state": ACTIVE}
 
     def rollback(self) -> dict:
@@ -308,6 +371,7 @@ class CoordinatorStore:
                 # nothing moved: just mark rolled back
                 self._set_meta("release_state", ROLLED_BACK)
                 self._event("rollback_complete", {"note": "no completed transfers"})
+                self._touch()
                 return {"state": ROLLED_BACK, "new_transfers": 0}
 
             # archive the original plan rows, then rebuild reversed batches
@@ -347,81 +411,80 @@ class CoordinatorStore:
             self._set_meta("rollback_mode", True)
             self._event("rollback_start",
                         {"release": rel["version"], "new_transfers": len(new_rows)})
+            self._maybe_advance()
+            self._touch()
             return {"state": ACTIVE, "new_transfers": len(new_rows)}
 
     # --------------------------------------------------------- service-facing API
-    def pull_directives(self, service: str) -> dict:
-        """Return what the service must do now: pending releases, in-flight claims."""
-        with self._lock:
+    def pull_directives(self, service: str, since: Optional[int] = None,
+                        wait: Optional[float] = None) -> dict:
+        """Long-poll sync: held until any state changes or ``wait`` elapses.
+
+        The service passes the ``seq`` of the last payload it saw (``None``
+        forces an immediate snapshot, e.g. after a reconnect). While nothing
+        changes the request simply waits, so a stable link costs one request
+        per long-poll period — at most 2 requests per 10 s in both directions.
+        """
+        hold = LONG_POLL_TIMEOUT if wait is None else wait
+        deadline = time.monotonic() + hold
+        with self._change:
             self.heartbeat(service)
-            state = self.release_state()
-            rel = self.current_release()
+            self._maybe_advance()
+            if since is None or since != self._seq:
+                return self._sync_payload(service)
+            self._waiting.add(service)
+            try:
+                while since == self._seq:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        break
+                    self._change.wait(remaining)
+            finally:
+                self._waiting.discard(service)
+            return self._sync_payload(service)
 
-            releases = [
-                dict(r) for r in self._db.execute(
-                    "SELECT transfer_id,recipient,amount FROM transfers "
-                    "WHERE donor=? AND state=? ORDER BY seq",
-                    (service, RELEASING),
-                )
-            ]
-            claims = [
-                dict(r) for r in self._db.execute(
-                    "SELECT transfer_id,slot_id FROM transfers "
-                    "WHERE recipient=? AND state=? ORDER BY seq",
-                    (service, IN_FLIGHT),
-                )
-            ]
-            next_pending = self._db.execute(
-                "SELECT * FROM transfers WHERE state=? ORDER BY seq LIMIT 1",
-                (PENDING,),
-            ).fetchone()
-
-            if (
-                state == ACTIVE
-                and next_pending is not None
-                and next_pending["donor"] == service
-                and self._batch_unblocked(next_pending["batch_index"])
-                and not self._has_live_handover()
-            ):
-                self._db.execute(
-                    "UPDATE transfers SET state=?,updated_at=? WHERE transfer_id=?",
-                    (RELEASING, time.time(), next_pending["transfer_id"]),
-                )
-                self._event("release_directive", {
-                    "transfer_id": next_pending["transfer_id"],
-                    "donor": service,
-                    "recipient": next_pending["recipient"],
-                })
-                releases.append({
-                    "transfer_id": next_pending["transfer_id"],
-                    "recipient": next_pending["recipient"],
-                    "amount": next_pending["amount"],
-                })
-
-            granted_slots = [
-                r["slot_id"] for r in self._db.execute(
-                    "SELECT slot_id FROM slots WHERE owner=? ORDER BY slot_id",
-                    (service,),
-                )
-            ]
-            # transfers this service participated in that are fully settled;
-            # the service uses this to retire its local directives after restart
-            settled = [
-                r["transfer_id"] for r in self._db.execute(
-                    "SELECT transfer_id FROM transfers WHERE state=? "
-                    "AND (donor=? OR recipient=?)",
-                    (DONE, service, service),
-                )
-            ]
-            return {
-                "service": service,
-                "release_state": state,
-                "release_version": rel["version"] if rel else None,
-                "releases": releases,
-                "claims": claims,
-                "granted_slots": granted_slots,
-                "settled": settled,
-            }
+    def _sync_payload(self, service: str) -> dict:
+        """Snapshot of everything a service must act on, stamped with ``seq``."""
+        releases = [
+            dict(r) for r in self._db.execute(
+                "SELECT transfer_id,recipient,amount FROM transfers "
+                "WHERE donor=? AND state=? ORDER BY seq",
+                (service, RELEASING),
+            )
+        ]
+        claims = [
+            dict(r) for r in self._db.execute(
+                "SELECT transfer_id,slot_id FROM transfers "
+                "WHERE recipient=? AND state=? ORDER BY seq",
+                (service, IN_FLIGHT),
+            )
+        ]
+        granted_slots = [
+            r["slot_id"] for r in self._db.execute(
+                "SELECT slot_id FROM slots WHERE owner=? ORDER BY slot_id",
+                (service,),
+            )
+        ]
+        # transfers this service participated in that are fully settled;
+        # the service uses this to retire its local directives after restart
+        settled = [
+            r["transfer_id"] for r in self._db.execute(
+                "SELECT transfer_id FROM transfers WHERE state=? "
+                "AND (donor=? OR recipient=?)",
+                (DONE, service, service),
+            )
+        ]
+        rel = self.current_release()
+        return {
+            "service": service,
+            "seq": self._seq,
+            "release_state": self.release_state(),
+            "release_version": rel["version"] if rel else None,
+            "releases": releases,
+            "claims": claims,
+            "granted_slots": granted_slots,
+            "settled": settled,
+        }
 
     def _has_live_handover(self) -> bool:
         row = self._db.execute(
@@ -472,6 +535,7 @@ class CoordinatorStore:
             self._event("slot_released",
                         {"transfer_id": transfer_id, "slot_id": slot_id,
                          "donor": service, "recipient": t["recipient"]})
+            self._touch()
             return {"ok": True, "state": IN_FLIGHT}
 
     def claim_slot(self, service: str, transfer_id: str, slot_id: str) -> dict:
@@ -505,6 +569,10 @@ class CoordinatorStore:
                         {"transfer_id": transfer_id, "slot_id": slot_id,
                          "recipient": service})
             self._maybe_complete()
+            # the settled handover may unblock the next one: tell the next
+            # donor immediately (its held /sync returns at once)
+            self._maybe_advance()
+            self._touch()
             return {"ok": True, "state": DONE}
 
     def _maybe_complete(self) -> None:
@@ -555,7 +623,10 @@ class CoordinatorStore:
                     "name": r["name"],
                     "base_url": r["base_url"],
                     "actual_quota": owners.get(r["name"], 0),
-                    "online": (now - (r["last_seen"] or 0)) < 5.0,
+                    # a held long-poll is proof of connectivity; without one,
+                    # fall back to heartbeat freshness
+                    "online": r["name"] in self._waiting
+                    or (now - (r["last_seen"] or 0)) < 5.0,
                     "last_seen": r["last_seen"],
                 })
             rel = self.current_release()

@@ -59,8 +59,9 @@ class ServiceStore:
                 transfer_id TEXT PRIMARY KEY,
                 kind TEXT NOT NULL CHECK(kind IN ('release','claim')),
                 payload TEXT NOT NULL,
-                -- pending: not started; surrendered: local slot released, coordinator
-                -- ack pending; done: fully reconciled
+                -- pending: not started; surrendered: local change applied
+                -- (slot released / claimed slot accepted), coordinator ack
+                -- still pending; done: fully reconciled
                 state TEXT NOT NULL CHECK(state IN ('pending','surrendered','done')),
                 slot_id TEXT,
                 updated_at REAL NOT NULL
@@ -93,22 +94,31 @@ class ServiceStore:
                 (slot_id,),
             )
 
-    def reconcile_owned_slots(self, authoritative: set[str],
-                              locked: set[str]) -> None:
+    def reconcile_owned_slots(self, authoritative: set[str]) -> None:
         """Make the local slot set match the coordinator's authoritative set.
 
-        ``locked`` slots belong to release directives that have already been
-        surrendered locally but are not yet confirmed settled; they must be
-        retained until the coordinator reports the transfer as done.
+        Slots tied to unsettled handover directives are held out of
+        reconciliation (computed atomically under the same lock, so a
+        concurrent surrender cannot slip between the check and the update):
+
+        * a surrendered slot must not reappear locally even if the
+          coordinator's snapshot still lists it as ours (its ack is in
+          flight) — otherwise it could be handed to a job or surrendered
+          twice;
+        * a claimed-but-unacknowledged slot must not be dropped just because
+          the coordinator has not granted it yet.
         """
         with self._lock:
+            held = {r["slot_id"] for r in self._db.execute(
+                "SELECT slot_id FROM directives "
+                "WHERE state!='done' AND slot_id IS NOT NULL")}
             local = {r["slot_id"] for r in
                      self._db.execute("SELECT slot_id FROM slots")}
-            for missing in authoritative - local:
+            for missing in authoritative - local - held:
                 self._db.execute(
                     "INSERT OR IGNORE INTO slots(slot_id,status,grant_seq) "
                     "VALUES(?,'idle',NULL)", (missing,))
-            for stale in local - authoritative - locked:
+            for stale in local - authoritative - held:
                 # a stale slot is always idle: busy ones carry active jobs and
                 # the coordinator cannot have taken them without a directive
                 self._db.execute(
@@ -124,11 +134,21 @@ class ServiceStore:
         return json.loads(row["payload"])
 
     def upsert_directive(self, kind: str, transfer_id: str, payload: dict) -> None:
+        """Persist a directive from the coordinator (idempotent).
+
+        If the coordinator re-announces a directive we already marked done,
+        its acknowledgement was lost (e.g. the process died right after the
+        ack): reopen it in the ack-pending state so the worker confirms it
+        again instead of leaking the handover.
+        """
         with self._lock:
             self._db.execute(
                 "INSERT INTO directives(transfer_id,kind,payload,state,updated_at) "
                 "VALUES(?,?,?,'pending',?) "
-                "ON CONFLICT(transfer_id) DO UPDATE SET payload=excluded.payload",
+                "ON CONFLICT(transfer_id) DO UPDATE SET "
+                "payload=excluded.payload, "
+                "state=CASE WHEN directives.state='done' THEN 'surrendered' "
+                "ELSE directives.state END",
                 (transfer_id, kind, json.dumps(payload, ensure_ascii=False), time.time()),
             )
 
@@ -167,14 +187,19 @@ class ServiceStore:
             return slot_id
 
     def accept_claimed_slot(self, transfer_id: str, slot_id: str) -> None:
-        """Register a slot claimed from the coordinator (priority handover)."""
+        """Register a slot claimed from the coordinator (priority handover).
+
+        The directive moves to the ack-pending state (not straight to done):
+        if the acknowledgement to the coordinator is lost, the next sync
+        re-announces the claim and the worker confirms it again.
+        """
         with self._lock:
             self._db.execute(
                 "INSERT OR IGNORE INTO slots(slot_id,status,grant_seq) "
                 "VALUES(?,'idle',NULL)",
                 (slot_id,),
             )
-            self.mark_directive(transfer_id, "done", slot_id)
+            self.mark_directive(transfer_id, "surrendered", slot_id)
 
     # ------------------------------------------------------------------- jobs
     def _count(self, where: str = "1=1", *args: Any) -> int:

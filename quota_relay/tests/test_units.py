@@ -2,6 +2,8 @@
 import os
 import sys
 import tempfile
+import threading
+import time
 import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -115,9 +117,13 @@ class CoordinatorTest(unittest.TestCase):
         self._settle("svc-a", "svc-b")
         self._settle("svc-a", "svc-b")
         self.c.pause()  # pause before rollback is the safe path
+        # the batch-1 directive was already issued (advancement is proactive);
+        # already-released slots still settle while paused
+        self._settle("svc-b", "svc-c")
         out = self.c.rollback()
         self.assertEqual(out["state"], ACTIVE)
-        self.assertEqual(out["new_transfers"], 2)
+        self.assertEqual(out["new_transfers"], 3)
+        self._settle("svc-c", "svc-b")  # rollback batches run newest first
         for _ in range(2):
             self._settle("svc-b", "svc-a")
         st = self.c.status()
@@ -161,6 +167,54 @@ class CoordinatorTest(unittest.TestCase):
         self.assertEqual(st["batches"][0]["done"], 1)
         self.assertEqual(st["batches"][0]["total"], 2)
         reopened.close()
+
+    def test_long_poll_returns_immediately_when_stale(self):
+        self.c.submit_release("v1", [[{"from": "svc-a", "to": "svc-b", "amount": 1}]])
+        start = time.monotonic()
+        payload = self.c.pull_directives("svc-a", since=None, wait=5.0)
+        self.assertLess(time.monotonic() - start, 1.0)
+        self.assertEqual(len(payload["releases"]), 1)  # directive already issued
+        self.assertIn("seq", payload)
+
+    def test_long_poll_wakes_on_change(self):
+        self.c.submit_release("v1", [[{"from": "svc-a", "to": "svc-b", "amount": 1}]])
+        seq0 = self.c.pull_directives("svc-a")["seq"]
+        got = {}
+        start = time.monotonic()
+
+        def waiter():
+            got["payload"] = self.c.pull_directives("svc-b", since=seq0, wait=5.0)
+            got["elapsed"] = time.monotonic() - start
+
+        t = threading.Thread(target=waiter, daemon=True)
+        t.start()
+        time.sleep(0.3)
+        self.c.pause()  # any state change must wake the held poll
+        t.join(timeout=3)
+        self.assertIn("payload", got, "held poll did not return")
+        self.assertLess(got["elapsed"], 2.0)  # woke on change, not on timeout
+        self.assertEqual(got["payload"]["release_state"], PAUSED)
+        self.assertNotEqual(got["payload"]["seq"], seq0)
+
+    def test_long_poll_timeout_returns_same_seq(self):
+        self.c.submit_release("v1", [[{"from": "svc-a", "to": "svc-b", "amount": 1}]])
+        first = self.c.pull_directives("svc-a")
+        start = time.monotonic()
+        again = self.c.pull_directives("svc-a", since=first["seq"], wait=0.3)
+        self.assertGreaterEqual(time.monotonic() - start, 0.25)
+        self.assertEqual(again["seq"], first["seq"])
+        self.assertEqual(again["releases"], first["releases"])
+
+    def test_advance_notifies_waiting_donor(self):
+        self.c.submit_release("v1", [
+            [{"from": "svc-a", "to": "svc-b", "amount": 1}],
+            [{"from": "svc-b", "to": "svc-c", "amount": 1}],
+        ])
+        self._settle("svc-a", "svc-b")  # settling batch 0 advances batch 1
+        # svc-b's directive was issued by the claim above, without any poll
+        d = self.c.pull_directives("svc-b", since=None, wait=0.1)
+        self.assertEqual(len(d["releases"]), 1)
+        self.assertEqual(d["releases"][0]["recipient"], "svc-c")
 
 
 class ServiceStoreTest(unittest.TestCase):
@@ -217,6 +271,33 @@ class ServiceStoreTest(unittest.TestCase):
         self.assertEqual(self.s.status()["actual_quota"], 4)
         job = self.s.accept_job(duration=10)
         self.assertTrue(job["slot_id"])
+
+    def test_reannounced_done_directive_reopens_for_ack(self):
+        self.s.upsert_directive("claim", "c1", {"slot_id": "floating-1"})
+        self.s.accept_claimed_slot("c1", "floating-1")
+        self.s.mark_directive("c1", "done")
+        # the coordinator re-announces it (our ack was lost): the directive
+        # must reopen in ack-pending state instead of leaking the handover
+        self.s.upsert_directive("claim", "c1", {"slot_id": "floating-1"})
+        pending = self.s.pending_directives("claim")
+        self.assertEqual(len(pending), 1)
+        self.assertEqual(pending[0]["state"], "surrendered")
+
+    def test_reconcile_respects_directive_held_slots(self):
+        # a surrendered slot must not reappear while its ack is in flight,
+        # even if the coordinator's snapshot still lists it as ours
+        self.s.upsert_directive("release", "t1", {"recipient": "svc-b", "amount": 1})
+        slot = self.s.surrender_one("t1")
+        self.assertIsNotNone(slot)
+        self.s.reconcile_owned_slots({"s0", "s1", "s2", slot})
+        self.assertEqual(self.s.status()["actual_quota"], 2)
+        # a claimed-but-unacknowledged slot must survive reconciliation
+        self.s.upsert_directive("claim", "c1", {"slot_id": "floating-1"})
+        self.s.accept_claimed_slot("c1", "floating-1")
+        self.s.reconcile_owned_slots({"s0", "s1"})
+        slots = {r["slot_id"] for r in self.s.status()["slots"]}
+        self.assertIn("floating-1", slots)
+        self.assertNotIn("s2", slots)  # stale and idle: dropped
 
 
 if __name__ == "__main__":
