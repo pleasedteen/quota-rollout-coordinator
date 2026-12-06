@@ -221,3 +221,142 @@ class ServiceStoreTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
+
+
+class RecoverySemanticsTest(unittest.TestCase):
+    """The three break classes, at store level, without any sockets."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.cdb = os.path.join(self.tmp.name, "coord.db")
+        self.c = CoordinatorStore(self.cdb)
+        for name in ("svc-a", "svc-b", "svc-c"):
+            self.c.register(name, f"http://x/{name}")
+        self.c.assign_initial_quota({"svc-a": 6, "svc-b": 4, "svc-c": 2})
+        self.a = ServiceStore(os.path.join(self.tmp.name, "a.db"), "svc-a", "http://c")
+        self.b = ServiceStore(os.path.join(self.tmp.name, "b.db"), "svc-b", "http://c")
+        # initial local slot sets
+        data_a = self.c.pull_directives("svc-a")
+        data_b = self.c.pull_directives("svc-b")
+        self.a.reconcile(set(data_a["granted_slots"]), set())
+        self.b.reconcile(set(data_b["granted_slots"]), set())
+
+    def tearDown(self):
+        self.a.close()
+        self.b.close()
+        self.c.close()
+        self.tmp.cleanup()
+
+    def _issue(self, batches=None):
+        self.c.submit_release("v1", batches or [
+            [{"from": "svc-a", "to": "svc-b", "amount": 1}]])
+        tid = self.c.status()["transfers"][0]["transfer_id"]
+        self.c.pull_directives("svc-a")          # PENDING -> RELEASING
+        self.a.upsert_directive("release", tid, {"recipient": "svc-b", "amount": 1})
+        return tid
+
+    def test_stale_ownership_never_restores_a_surrendered_slot(self):
+        tid = self._issue()
+        slot = self.a.surrender_one(tid)
+        # the coordinator has NOT booked it; its own view still assigns the slot
+        # to svc-a. reconcile must not add it back.
+        data = self.c.pull_directives("svc-a")
+        self.assertIn(slot, data["granted_slots"])
+        self.a.reconcile(set(data["granted_slots"]), self.a.protected_slot_ids())
+        self.assertNotIn(slot, [s["slot_id"] for s in self.a.status()["slots"]])
+        self.assertEqual(self.a.status()["actual_quota"], 5)
+
+    def test_retry_sends_the_same_slot_once(self):
+        tid = self._issue()
+        slot = self.a.surrender_one(tid)
+        self.assertEqual(self.a.surrender_one(tid), slot)   # idempotent retry
+        self.assertEqual(self.a.status()["actual_quota"], 5)
+        self.c.release_slot("svc-a", tid, slot)
+        self.assertEqual(len(self.c.status()["floating_slots"]), 1)
+
+    def test_surrendered_slot_cannot_take_new_work(self):
+        tid = self._issue()
+        self.a.surrender_one(tid)
+        self.assertEqual(self.a.available_for_jobs(), 5)
+        for _ in range(5):
+            self.a.accept_job(duration=10)
+        with self.assertRaises(ApiError):
+            self.a.accept_job(duration=10)
+
+    def test_lost_claim_ack_is_retried_not_dropped(self):
+        tid = self._issue()
+        slot = self.a.surrender_one(tid)
+        self.c.release_slot("svc-a", tid, slot)
+        self.b.upsert_directive("claim", tid, {"slot_id": slot})
+        # local application happened; the coordinator books it; ack never arrives
+        self.b.accept_claimed_slot(tid, slot)
+        self.c.claim_slot("svc-b", tid, slot)
+        self.assertEqual(self.b.status()["actual_quota"], 5)
+        self.assertTrue(self.b.pending_directives("claim"))   # still open
+        # reconnect: settled list retires it, no duplicate slot was added
+        data = self.c.pull_directives("svc-b")
+        self.b.reconcile(set(data["granted_slots"]), self.b.protected_slot_ids())
+        for t in data["settled"]:
+            self.b.mark_directive(t, "done")
+        self.b.ack_claim(tid, slot)
+        self.assertFalse(self.b.pending_directives("claim"))
+        self.assertEqual(self.b.status()["actual_quota"], 5)
+        self.assertEqual([s["slot_id"] for s in self.b.status()["slots"]].count(slot), 1)
+
+    def test_done_directive_is_terminal(self):
+        tid = self._issue()
+        slot = self.a.surrender_one(tid)
+        self.a.mark_directive(tid, "done", slot)
+        # a later reopen attempt (rerun of the same directive) must not undo it
+        self.a.upsert_directive("release", tid, {"recipient": "svc-b", "amount": 1})
+        self.a.mark_directive(tid, "surrendered", slot)
+        row = self.a._db.execute(
+            "SELECT state FROM directives WHERE transfer_id=?", (tid,)).fetchone()
+        self.assertEqual(row["state"], "done")
+
+    def test_midwrite_surrender_rolls_back_exactly(self):
+        from quota_relay import faults
+        tid = self._issue()
+        seen = {}
+
+        def hook(point):
+            if point == "svc.surrender.after_slot_removed":
+                seen["slot"] = self.a.status()["actual_quota"]
+                raise RuntimeError("crash")
+
+        faults.install(hook)
+        try:
+            with self.assertRaises(RuntimeError):
+                self.a.surrender_one(tid)
+        finally:
+            faults.clear()
+        # the delete did not commit: quota intact and directive still pending
+        self.assertEqual(self.a.status()["actual_quota"], 6)
+        row = self.a._db.execute(
+            "SELECT state FROM directives WHERE transfer_id=?", (tid,)).fetchone()
+        self.assertEqual(row["state"], "pending")
+
+    def test_midwrite_coordinator_claim_rolls_back_exactly(self):
+        from quota_relay import faults
+        tid = self._issue()
+        slot = self.a.surrender_one(tid)
+        self.c.release_slot("svc-a", tid, slot)
+
+        def hook(point):
+            if point == "coord.claim.after_slot_inserted":
+                raise RuntimeError("crash")
+
+        faults.install(hook)
+        try:
+            with self.assertRaises(RuntimeError):
+                self.c.claim_slot("svc-b", tid, slot)
+        finally:
+            faults.clear()
+        st = self.c.status()
+        # exactly one floating slot, transfer still in flight, no double booking
+        self.assertEqual(st["floating_slots"], [slot])
+        self.assertEqual(st["in_flight"][0]["state"], IN_FLIGHT)
+        self.c.claim_slot("svc-b", tid, slot)     # retry settles cleanly
+        self.assertEqual(self.c.status()["release_state"], COMPLETED)
+        owners = {s["name"]: s["actual_quota"] for s in self.c.status()["services"]}
+        self.assertEqual(owners, {"svc-a": 5, "svc-b": 5, "svc-c": 2})

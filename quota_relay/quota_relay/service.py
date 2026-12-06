@@ -14,11 +14,131 @@ import argparse
 import signal
 import threading
 import time
+from typing import Any, Callable, Optional
 
 from .httputil import ApiError, HttpServer, request
 from .service_store import ServiceStore
 
 SYNC_INTERVAL = 0.25
+
+# (method, url, payload, timeout) -> decoded JSON payload
+Transport = Callable[[str, str, Optional[dict], float], Any]
+
+
+def _http_transport(method: str, url: str, payload: Optional[dict],
+                    timeout: float) -> Any:
+    return request(method, url, payload, timeout=timeout)
+
+
+class SyncAgent:
+    """Service-side release reconciliation, independent of the HTTP server.
+
+    Owns the whole "pull directives, reconcile slots, claim/release" loop. The
+    transport is injectable so the same logic can run fully offline against an
+    in-process coordinator (used by ``scripts/recovery_check.py``) without
+    opening a socket. A transport returns the JSON payload or raises
+    :class:`~quota_relay.httputil.ApiError` for HTTP status errors;
+    ``ConnectionError`` means the link dropped.
+    """
+
+    def __init__(self, name: str, store: ServiceStore, coordinator_url: str,
+                 transport: Transport):
+        self.name = name
+        self.store = store
+        self.coordinator_url = coordinator_url.rstrip("/")
+        self._transport = transport
+
+    def sync_once(self) -> None:
+        data = self._transport(
+            "POST", f"{self.coordinator_url}/sync", {"name": self.name}, 3.0)
+        self.apply_sync(data)
+
+    # ------------------------------------------------------- testable core
+    def apply_sync(self, data: dict) -> None:
+        """Apply one coordinator sync payload to local state.
+
+        Order is deliberate: reconcile against the authoritative set, then
+        refresh open directives, then settle, then claim (priority), then
+        surrender.
+
+        Every local slot mutation is idempotent and driven by the coordinator's
+        authoritative view, so a lost request, a lost receipt, or a crash at any
+        single write is repaired by the next sync rather than double-booked.
+        """
+        store = self.store
+
+        # 1) reconcile owned slots against the authoritative set. Slots already
+        #    surrendered for an open transfer are protected and are never re-added;
+        #    this is what stops a stale/old ownership view from putting a given-up
+        #    slot back into the donor's job pool.
+        store.reconcile(set(data.get("granted_slots", [])),
+                        store.protected_slot_ids())
+
+        # 2) persist directives from the coordinator (idempotent). A directive
+        #    that already finished is never reopened.
+        for rel in data.get("releases", []):
+            store.upsert_directive(
+                "release", rel["transfer_id"],
+                {"recipient": rel["recipient"], "amount": rel["amount"]})
+        for cl in data.get("claims", []):
+            store.upsert_directive(
+                "claim", cl["transfer_id"], {"slot_id": cl["slot_id"]})
+
+        # 3) retire directives the coordinator already considers settled
+        #    (e.g. the ack was lost, or local state is behind after a restart).
+        for transfer_id in data.get("settled", []):
+            store.mark_directive(transfer_id, "done")
+
+        # 4) claims first: a freed slot is handed over with priority. The local
+        #    slot is added before the ack; if the ack is lost the directive
+        #    stays open and this step re-runs idempotently next sync.
+        for d in store.pending_directives("claim"):
+            payload = store.directive_payload(d["transfer_id"])
+            slot_id = payload["slot_id"]
+            store.accept_claimed_slot(d["transfer_id"], slot_id)
+            try:
+                self._transport(
+                    "POST", f"{self.coordinator_url}/claim",
+                    {"service": self.name, "transfer_id": d["transfer_id"],
+                     "slot_id": slot_id}, 3.0)
+                store.ack_claim(d["transfer_id"], slot_id)
+            except ApiError as exc:
+                self._handle_ack_error("claim", d["transfer_id"], exc)
+            except ConnectionError as exc:
+                print(f"[{self.name}] claim ack lost for {d['transfer_id']}: {exc}")
+
+        # 5) releases: only idle slots can be surrendered
+        for d in store.pending_directives("release"):
+            slot_id = store.surrender_one(d["transfer_id"])
+            if slot_id is None:
+                continue  # all slots busy; retry on next tick
+            try:
+                self._transport(
+                    "POST", f"{self.coordinator_url}/release",
+                    {"service": self.name, "transfer_id": d["transfer_id"],
+                     "slot_id": slot_id}, 3.0)
+            except ApiError as exc:
+                self._handle_ack_error("release", d["transfer_id"], exc)
+            except ConnectionError as exc:
+                print(f"[{self.name}] release ack lost for {d['transfer_id']}: {exc}")
+
+    def _handle_ack_error(self, kind: str, transfer_id: str, exc: ApiError) -> None:
+        """Decide what a failed handover acknowledgement means locally.
+
+        * 404 unknown transfer -> the coordinator reset/no longer tracks it;
+          retire the local directive and let slot reconciliation fix ownership.
+        * 409 state conflict   -> the coordinator already advanced the transfer;
+          keep the directive (it is already applied locally) until the next sync
+          reports it settled.
+        """
+        if exc.status == 404:
+            print(f"[{self.name}] {kind} {transfer_id} unknown to coordinator "
+                  "(reset?); retiring local directive")
+            self.store.retire_directive(transfer_id)
+        elif exc.status == 409:
+            print(f"[{self.name}] {kind} ack conflict: {exc.message}")
+        else:
+            raise exc
 
 
 class ServiceNode:
@@ -27,6 +147,8 @@ class ServiceNode:
         self.name = name
         self.coordinator_url = coordinator_url.rstrip("/")
         self.store = ServiceStore(db_path, name, self.coordinator_url)
+        self.agent = SyncAgent(name, self.store, self.coordinator_url,
+                               _http_transport)
         self.host = host
         self._stop = threading.Event()
         self.server = HttpServer(host, port, {
@@ -88,73 +210,7 @@ class ServiceNode:
             self._stop.wait(SYNC_INTERVAL)
 
     def _sync_once(self) -> None:
-        data = request("POST", f"{self.coordinator_url}/sync",
-                       {"name": self.name}, timeout=3.0)
-
-        # 1) reconcile owned slots against the coordinator's authoritative set.
-        #    Slots tied to an unfinished local release directive are kept even if
-        #    the coordinator has already taken ownership (in-flight handover).
-        locked = {
-            r["slot_id"] for r in self.store.pending_directives("release")
-            if r["slot_id"]
-        }
-        self.store.reconcile_owned_slots(
-            set(data.get("granted_slots", [])), locked)
-
-        # 2) persist directives from the coordinator (idempotent)
-        for rel in data.get("releases", []):
-            self.store.upsert_directive(
-                "release", rel["transfer_id"],
-                {"recipient": rel["recipient"], "amount": rel["amount"]})
-        for cl in data.get("claims", []):
-            self.store.upsert_directive(
-                "claim", cl["transfer_id"], {"slot_id": cl["slot_id"]})
-
-        # 2b) retire directives the coordinator already considers settled
-        #     (e.g. ack that was lost, or state after a service restart)
-        for transfer_id in data.get("settled", []):
-            self.store.mark_directive(transfer_id, "done")
-
-        # 3) claims first: a freed slot is handed over with priority
-        for d in self.store.pending_directives("claim"):
-            payload = self.store.directive_payload(d["transfer_id"])
-            slot_id = payload["slot_id"]
-            self.store.accept_claimed_slot(d["transfer_id"], slot_id)
-            try:
-                request("POST", f"{self.coordinator_url}/claim",
-                        {"service": self.name, "transfer_id": d["transfer_id"],
-                         "slot_id": slot_id}, timeout=3.0)
-            except ApiError as exc:
-                self._handle_ack_error("claim", d["transfer_id"], exc)
-
-        # 4) releases: only idle slots can be surrendered
-        for d in self.store.pending_directives("release"):
-            slot_id = self.store.surrender_one(d["transfer_id"])
-            if slot_id is None:
-                continue  # all slots busy; retry on next tick
-            try:
-                request("POST", f"{self.coordinator_url}/release",
-                        {"service": self.name, "transfer_id": d["transfer_id"],
-                         "slot_id": slot_id}, timeout=3.0)
-            except ApiError as exc:
-                self._handle_ack_error("release", d["transfer_id"], exc)
-
-    def _handle_ack_error(self, kind: str, transfer_id: str, exc: ApiError) -> None:
-        """Decide what a failed handover acknowledgement means locally.
-
-        * 404 unknown transfer  -> the coordinator reset/no longer tracks it;
-          retire the local directive and let slot reconciliation fix ownership.
-        * 409 state conflict    -> the coordinator already advanced the transfer;
-          keep the directive until its next sync reports it as settled.
-        """
-        if exc.status == 404:
-            print(f"[{self.name}] {kind} {transfer_id} unknown to coordinator "
-                  "(reset?); retiring local directive")
-            self.store.mark_directive(transfer_id, "done")
-        elif exc.status == 409:
-            print(f"[{self.name}] {kind} ack conflict: {exc.message}")
-        else:
-            raise exc
+        self.agent.sync_once()
 
     # ------------------------------------------------------------ lifecycle
     def serve(self) -> None:

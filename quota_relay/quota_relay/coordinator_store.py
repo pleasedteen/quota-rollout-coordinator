@@ -21,7 +21,9 @@ import time
 import uuid
 from typing import Any, Optional
 
+from . import faults
 from .httputil import ApiError
+from .sqliteutil import Transaction
 
 # release lifecycle
 IDLE = "idle"            # no release submitted
@@ -464,14 +466,19 @@ class CoordinatorStore:
             ).fetchone()["c"]
             if others:
                 raise ApiError("another handover is already in progress")
-            self._db.execute("DELETE FROM slots WHERE slot_id=?", (slot_id,))
-            self._db.execute(
-                "UPDATE transfers SET state=?,slot_id=?,updated_at=? WHERE transfer_id=?",
-                (IN_FLIGHT, slot_id, time.time(), transfer_id),
-            )
-            self._event("slot_released",
-                        {"transfer_id": transfer_id, "slot_id": slot_id,
-                         "donor": service, "recipient": t["recipient"]})
+            # delete ownership and record the floating slot atomically: a crash
+            # between them can neither lose nor duplicate the slot.
+            with Transaction(self._db):
+                self._db.execute("DELETE FROM slots WHERE slot_id=?", (slot_id,))
+                faults.inject("coord.release.after_slot_deleted")
+                self._db.execute(
+                    "UPDATE transfers SET state=?,slot_id=?,updated_at=? WHERE transfer_id=?",
+                    (IN_FLIGHT, slot_id, time.time(), transfer_id),
+                )
+                faults.inject("coord.release.after_transfer_in_flight")
+                self._event("slot_released",
+                            {"transfer_id": transfer_id, "slot_id": slot_id,
+                             "donor": service, "recipient": t["recipient"]})
             return {"ok": True, "state": IN_FLIGHT}
 
     def claim_slot(self, service: str, transfer_id: str, slot_id: str) -> dict:
@@ -494,17 +501,23 @@ class CoordinatorStore:
                 "SELECT 1 FROM slots WHERE slot_id=?", (slot_id,)
             ).fetchone():
                 raise ApiError("slot already owned")
-            self._db.execute(
-                "INSERT INTO slots(slot_id,owner) VALUES(?,?)", (slot_id, service)
-            )
-            self._db.execute(
-                "UPDATE transfers SET state=?,updated_at=? WHERE transfer_id=?",
-                (DONE, time.time(), transfer_id),
-            )
-            self._event("slot_claimed",
-                        {"transfer_id": transfer_id, "slot_id": slot_id,
-                         "recipient": service})
-            self._maybe_complete()
+            # give ownership back and settle the transfer atomically, and make
+            # completion part of the same transaction so a crash can never mark
+            # the release complete with an unowned slot in between.
+            with Transaction(self._db):
+                self._db.execute(
+                    "INSERT INTO slots(slot_id,owner) VALUES(?,?)", (slot_id, service)
+                )
+                faults.inject("coord.claim.after_slot_inserted")
+                self._db.execute(
+                    "UPDATE transfers SET state=?,updated_at=? WHERE transfer_id=?",
+                    (DONE, time.time(), transfer_id),
+                )
+                faults.inject("coord.claim.after_transfer_done")
+                self._event("slot_claimed",
+                            {"transfer_id": transfer_id, "slot_id": slot_id,
+                             "recipient": service})
+                self._maybe_complete()
             return {"ok": True, "state": DONE}
 
     def _maybe_complete(self) -> None:
