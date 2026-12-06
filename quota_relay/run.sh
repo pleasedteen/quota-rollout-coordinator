@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
 # One-command local verification.
 # Runs unit tests plus the full end-to-end demo (normal batching, crash
-# recovery, pause/resume and rollback) inside the 80-second budget.
+# recovery, pause/resume, rollback and mid-flight target change with
+# in-flight handover + coordinator/executor restarts) inside the 80s budget
+# (measured ~28-30s).
 set -euo pipefail
 
 cd "$(dirname "$0")"

@@ -1,0 +1,9 @@
+{
+  "version": "v2026.12-retarget",
+  "assignment": {
+    "svc-a": 3,
+    "svc-b": 5,
+    "svc-c": 4
+  },
+  "_comment": "mid-flight retarget: same fixed cluster total = 12; the coordinator recomputes residual one-slot handovers from the actual allocation after already-surrendered slots settle"
+}

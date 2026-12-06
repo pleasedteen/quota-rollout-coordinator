@@ -5,12 +5,16 @@ no mutable state in memory, so restarting the coordinator process resumes
 exactly from the last committed transaction.
 
 Invariants enforced here:
-  * total cluster quota is fixed once assigned;
+  * total cluster quota is fixed once assigned; every retarget keeps the same
+    total and only changes the per-service target vector;
   * batches are strictly FIFO: a transfer in batch k+1 is never issued while
     batch k still has unfinished transfers;
   * at most one slot globally is in-flight (released by donor, not yet claimed);
   * paused releases only settle already-released slots, no new releases;
-  * rollback rebuilds reverse batches from actually completed transfers.
+  * rollback rebuilds reverse batches from actually completed transfers;
+  * a mid-flight retarget settles already-surrendered (in_flight) handovers
+    first and recomputes every not-yet-surrendered move from the actual
+    allocation projected after those carried handovers.
 """
 from __future__ import annotations
 
@@ -121,6 +125,10 @@ class CoordinatorStore:
     def total_quota(self) -> Optional[int]:
         return self._get_meta("total_quota")
 
+    def target_quota(self) -> Optional[dict[str, int]]:
+        """Last published/retargeted per-service target vector, if any."""
+        return self._get_meta("target_quota")
+
     # ----------------------------------------------------------- registration
     def register(self, name: str, base_url: str) -> dict:
         with self._lock:
@@ -142,10 +150,22 @@ class CoordinatorStore:
                 raise ApiError(f"unknown service {name}", status=404)
 
     # --------------------------------------------------------- initial quota
-    def assign_initial_quota(self, assignment: dict[str, int]) -> dict:
-        """Operator sets the fixed total quota and per-service initial shares."""
+    def assign_initial_quota(self, assignment: dict[str, int],
+                             version: Optional[str] = None) -> dict:
+        """Set the fixed total quota and per-service shares / target.
+
+        With no live release this installs the initial slot ownership (the
+        operator ``quota`` command). While a release is active or paused the
+        same call is an online *retarget*: the total must be unchanged and the
+        remaining plan is recomputed toward ``assignment`` via
+        :meth:`_retarget_locked`.
+        """
         with self._lock:
             state = self.release_state()
+            if (state in (ACTIVE, PAUSED)
+                    and self.current_release() is not None
+                    and not self._get_meta("rollback_mode", False)):
+                return self._retarget_locked(assignment, version)
             if state not in (IDLE, ROLLED_BACK):
                 raise ApiError(f"cannot assign quota while release state is {state}")
             if not assignment:
@@ -169,6 +189,8 @@ class CoordinatorStore:
                     slot_rows.append((f"slot-{uuid.uuid4().hex[:10]}", svc))
             self._db.executemany("INSERT INTO slots(slot_id,owner) VALUES(?,?)", slot_rows)
             self._set_meta("total_quota", total)
+            target = {svc: assignment.get(svc, 0) for svc in sorted(known)}
+            self._set_meta("target_quota", target)
             self._set_meta(
                 "baseline_quota",
                 {svc: assignment.get(svc, 0) for svc in known},
@@ -176,7 +198,7 @@ class CoordinatorStore:
             if state == ROLLED_BACK:
                 self._set_meta("release_state", IDLE)
             self._event("initial_quota", {"assignment": assignment, "total": total})
-            return {"total": total, "assignment": assignment}
+            return {"total": total, "assignment": assignment, "target": target}
 
     # ------------------------------------------------------------- release plan
     def reset(self) -> dict:
@@ -189,6 +211,7 @@ class CoordinatorStore:
             self._db.execute("DELETE FROM transfers")
             self._db.execute("DELETE FROM slots")
             self._db.execute("DROP TABLE IF EXISTS transfer_archive")
+            self._db.execute("DELETE FROM meta WHERE key='target_quota'")
             self._set_meta("release_state", IDLE)
             self._set_meta("current_release", None)
             self._set_meta("rollback_mode", False)
@@ -199,8 +222,12 @@ class CoordinatorStore:
         with self._lock:
             if self.total_quota() is None:
                 raise ApiError("assign initial quota before submitting a release")
-            if self.release_state() != IDLE:
-                raise ApiError(f"a release already exists (state={self.release_state()})")
+            state = self.release_state()
+            # A completed epoch can be followed by another publication whose
+            # baseline is the *actual* current ownership (owner_counts below);
+            # archive the finished rows so the state machine tracks the new plan.
+            if state not in (IDLE, COMPLETED):
+                raise ApiError(f"a release already exists (state={state})")
             if not version or not isinstance(version, str):
                 raise ApiError("version name required")
             if not batches:
@@ -245,6 +272,17 @@ class CoordinatorStore:
                         f"plan over-allocates {svc}: baseline {baseline.get(svc,0)}, "
                         f"net {net}"
                     )
+            # the plan's final per-service target, derived from the *actual*
+            # current ownership (baseline) plus the planned net movement
+            targets = {
+                svc: baseline.get(svc, 0) + planned_net.get(svc, 0)
+                for svc in sorted(known)
+            }
+
+            # a completed previous epoch is archived; its transfers are all DONE
+            if state == COMPLETED:
+                self._archive_transfers_locked()
+                self._set_meta("rollback_mode", False)
 
             self._db.executemany(
                 "INSERT INTO transfers(transfer_id,item_id,release_id,batch_index,seq,"
@@ -252,15 +290,178 @@ class CoordinatorStore:
                 "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 rows,
             )
+            self._set_meta("target_quota", targets)
             self._set_meta(
                 "current_release",
                 {"release_id": release_id, "version": version,
-                 "batches": batches, "baseline": baseline, "submitted_at": now},
+                 "batches": batches, "baseline": baseline, "target": targets,
+                 "submitted_at": now},
             )
             self._set_meta("release_state", ACTIVE)
             self._event("release_submit",
-                        {"release_id": release_id, "version": version, "batches": batches})
-            return {"release_id": release_id, "version": version, "transfers": len(rows)}
+                        {"release_id": release_id, "version": version, "batches": batches,
+                         "target": targets})
+            return {"release_id": release_id, "version": version,
+                    "transfers": len(rows), "target": targets}
+
+    # ------------------------------------------------------------- retargeting
+    def retarget(self, assignment: dict[str, int],
+                 version: Optional[str] = None) -> dict:
+        """Change the final per-service target while a release is in flight.
+
+        Same-total constraint and handover ordering rules are identical to a
+        normal release; see :meth:`_retarget_locked` for the recomputation.
+        """
+        with self._lock:
+            return self._retarget_locked(assignment, version)
+
+    def _validate_target_assignment(self, assignment: Any) -> dict[str, int]:
+        if not assignment or not isinstance(assignment, dict):
+            raise ApiError("target assignment must be a non-empty JSON object")
+        known = {r["name"] for r in self._db.execute("SELECT name FROM services")}
+        unknown = set(assignment) - known
+        if unknown:
+            raise ApiError(f"unknown services: {sorted(unknown)}")
+        targets: dict[str, int] = {}
+        for svc, value in assignment.items():
+            if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+                raise ApiError(f"target quota for {svc} must be a non-negative integer")
+            targets[svc] = value
+        total = self.total_quota()
+        if total is None:
+            raise ApiError("assign initial quota before changing the target")
+        if sum(targets.values()) != total:
+            raise ApiError(
+                f"new target total {sum(targets.values())} != fixed cluster total {total}"
+            )
+        # every known service gets an explicit target (default 0) so the sync
+        # payload always carries a complete vector
+        return {svc: targets.get(svc, 0) for svc in sorted(known)}
+
+    def _archive_transfers_locked(self) -> None:
+        """Move the current plan rows into the append-only archive table."""
+        self._db.execute(
+            "CREATE TABLE IF NOT EXISTS transfer_archive AS SELECT * FROM transfers WHERE 0"
+        )
+        self._db.execute("INSERT INTO transfer_archive SELECT * FROM transfers")
+        self._db.execute("DELETE FROM transfers")
+
+    def _retarget_locked(self, assignment: dict[str, int],
+                         version: Optional[str]) -> dict:
+        state = self.release_state()
+        rel = self.current_release()
+        if state not in (ACTIVE, PAUSED) or rel is None:
+            raise ApiError(
+                f"no active release to retarget (state={state}); submit a release "
+                "or assign the initial quota first"
+            )
+        if self._get_meta("rollback_mode", False):
+            raise ApiError("a rollback is in progress; let it settle before retarget")
+        targets = self._validate_target_assignment(assignment)
+
+        live = self._db.execute(
+            "SELECT * FROM transfers WHERE state IN (?,?) ORDER BY seq, transfer_id",
+            (RELEASING, IN_FLIGHT),
+        ).fetchall()
+        # Already surrendered at the coordinator (slot row deleted, floating):
+        # these are committed and settle first under their original terms.
+        preserved = [t for t in live if t["state"] == IN_FLIGHT]
+        # Issued but never surrendered (the donor still owns the slot and may
+        # be waiting for an idle slot): the new target recomputes these.
+        cancelled = [t for t in live if t["state"] == RELEASING]
+
+        # Baseline for the recomputation = actual ownership plus the slots that
+        # the preserved handovers are about to deliver to their recipients.
+        projected = self.owner_counts()
+        for t in preserved:
+            projected[t["recipient"]] = projected.get(t["recipient"], 0) + 1
+
+        self._archive_transfers_locked()
+
+        now = time.time()
+        new_release_id = f"rel-{uuid.uuid4().hex[:8]}"
+        new_version = version or f"{rel.get('version') or 'release'}-retarget-{int(now)}"
+        rows: list[tuple] = []
+        seq = 0
+        preserved_ids: list[str] = []
+
+        # Batch 0: carry the committed floating handover(s) over with the very
+        # same transfer ids / slot ids so in-flight acks and claims keep working.
+        for t in preserved:
+            rows.append((
+                t["transfer_id"], t["item_id"], new_release_id, 0, seq,
+                t["donor"], t["recipient"], 1, IN_FLIGHT, t["is_rollback"],
+                t["slot_id"], t["created_at"], now,
+            ))
+            preserved_ids.append(t["transfer_id"])
+            seq += 1
+
+        # Residual delta from projected allocation to the new target, expanded
+        # into one-slot handovers so the global at-most-one-floating invariant
+        # and the same FIFO/gate machinery keep holding.
+        excess = {s: projected.get(s, 0) - targets[s]
+                  for s in targets if projected.get(s, 0) > targets[s]}
+        deficit = {s: targets[s] - projected.get(s, 0)
+                   for s in targets if targets[s] > projected.get(s, 0)}
+        d_left = dict(excess)
+        r_left = dict(deficit)
+        pairs: list[tuple[str, str]] = []
+        for donor in sorted(d_left):
+            while d_left[donor] > 0:
+                recipient = next(r for r in sorted(r_left) if r_left[r] > 0)
+                pairs.append((donor, recipient))
+                d_left[donor] -= 1
+                r_left[recipient] -= 1
+        delta_batch = 0 if not preserved else 1
+        for donor, recipient in pairs:
+            rows.append((
+                f"t-{uuid.uuid4().hex[:8]}", f"rt-item-{uuid.uuid4().hex[:8]}",
+                new_release_id, delta_batch, seq, donor, recipient, 1, PENDING,
+                0, None, now, now,
+            ))
+            seq += 1
+
+        self._db.executemany(
+            "INSERT INTO transfers(transfer_id,item_id,release_id,batch_index,seq,"
+            "donor,recipient,amount,state,is_rollback,slot_id,created_at,updated_at) "
+            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            rows,
+        )
+        self._set_meta("target_quota", targets)
+        self._set_meta("current_release", {
+            "release_id": new_release_id,
+            "version": new_version,
+            "batches": [{"retarget": True, "moves": pairs}],
+            "baseline": projected,
+            "target": targets,
+            "retargeted_from": rel.get("version"),
+            "submitted_at": now,
+        })
+        # Do not silently change the operator's run state: active stays active,
+        # paused stays paused (the carried handover still settles either way).
+        self._set_meta("release_state", state)
+        self._event("retarget_submit", {
+            "from_version": rel.get("version"),
+            "version": new_version,
+            "target": targets,
+            "baseline_projected": projected,
+            "preserved": len(preserved),
+            "cancelled_releasing": len(cancelled),
+            "replanned": len(pairs),
+            "preserved_transfers": preserved_ids,
+            "cancelled_transfers": [t["transfer_id"] for t in cancelled],
+        })
+        return {
+            "retargeted": True,
+            "release_id": new_release_id,
+            "version": new_version,
+            "state": state,
+            "target": targets,
+            "total": sum(targets.values()),
+            "preserved": len(preserved),
+            "cancelled": len(cancelled),
+            "replanned": len(pairs),
+        }
 
     def pause(self) -> dict:
         with self._lock:
@@ -306,6 +507,7 @@ class CoordinatorStore:
             ).fetchall()
             if not done_rows:
                 # nothing moved: just mark rolled back
+                self._set_meta("target_quota", rel.get("baseline"))
                 self._set_meta("release_state", ROLLED_BACK)
                 self._event("rollback_complete", {"note": "no completed transfers"})
                 return {"state": ROLLED_BACK, "new_transfers": 0}
@@ -343,6 +545,7 @@ class CoordinatorStore:
                 "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 new_rows,
             )
+            self._set_meta("target_quota", rel["baseline"])
             self._set_meta("release_state", ACTIVE)
             self._set_meta("rollback_mode", True)
             self._event("rollback_start",
@@ -417,6 +620,7 @@ class CoordinatorStore:
                 "service": service,
                 "release_state": state,
                 "release_version": rel["version"] if rel else None,
+                "targets": self.target_quota(),
                 "releases": releases,
                 "claims": claims,
                 "granted_slots": granted_slots,
@@ -549,21 +753,29 @@ class CoordinatorStore:
                 if t["state"] == DONE:
                     b["done"] += 1
             now = time.time()
+            targets = self.target_quota() or {}
             services = []
             for r in svc_rows:
                 services.append({
                     "name": r["name"],
                     "base_url": r["base_url"],
                     "actual_quota": owners.get(r["name"], 0),
+                    "target_quota": targets.get(r["name"]),
                     "online": (now - (r["last_seen"] or 0)) < 5.0,
                     "last_seen": r["last_seen"],
                 })
             rel = self.current_release()
+            all_slots = [{"slot_id": r["slot_id"], "owner": r["owner"]}
+                         for r in self._db.execute(
+                             "SELECT slot_id,owner FROM slots ORDER BY slot_id")]
             return {
                 "release_state": self.release_state(),
                 "total_quota": self.total_quota(),
+                "target": targets or None,
+                "slots": all_slots,
                 "release": ({"version": rel["version"], "release_id": rel["release_id"],
-                             "baseline": rel["baseline"]} if rel else None),
+                             "baseline": rel["baseline"],
+                             "target": rel.get("target")} if rel else None),
                 "services": services,
                 "batches": [batches[k] for k in sorted(batches)],
                 "transfers": transfers,

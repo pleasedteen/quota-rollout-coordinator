@@ -3,6 +3,8 @@
 Usage examples:
   python -m quota_relay.cli status
   python -m quota_relay.cli quota data/initial_quota.json
+  python -m quota_relay.cli quota data/retarget_target.json   # mid-flight retarget
+  python -m quota_relay.cli retarget data/retarget_target.json # explicit alias
   python -m quota_relay.cli release data/release_plan.json
   python -m quota_relay.cli pause | resume | rollback
   python -m quota_relay.cli events
@@ -31,8 +33,16 @@ class CoordinatorClient:
     def events(self, limit: int = 30) -> list[dict]:
         return self.call("GET", f"/events?limit={limit}")
 
-    def assign_quota(self, assignment: dict[str, int]) -> dict:
-        return self.call("POST", "/admin/quota", {"assignment": assignment})
+    def assign_quota(self, assignment: dict[str, int],
+                     version: Optional[str] = None) -> dict:
+        return self.call("POST", "/admin/quota",
+                         {"assignment": assignment, "version": version})
+
+    def retarget(self, assignment: dict[str, int],
+                 version: Optional[str] = None) -> dict:
+        """Mid-flight target change; the server routes the quota endpoint to
+        the retarget state machine whenever a release is active/paused."""
+        return self.assign_quota(assignment, version)
 
     def reset(self) -> dict:
         return self.call("POST", "/admin/reset")
@@ -62,15 +72,19 @@ def render_status(st: dict) -> str:
     lines.append(f"release_state : {st['release_state']}"
                  + (f"  (version={rel['version']})" if rel else ""))
     lines.append(f"total_quota   : {st['total_quota']}")
+    if st.get("target"):
+        lines.append(f"target        : {json.dumps(st['target'], ensure_ascii=False)}")
     floating = st.get("floating_slots", [])
     lines.append(f"floating slots: {floating if floating else '-'} (max 1 by invariant)")
     lines.append("-" * 68)
-    lines.append(f"{'service':<10}{'quota':>7}{'online':>9}{'last_seen':>22}")
+    lines.append(f"{'service':<10}{'actual':>7}{'target':>7}{'online':>9}{'last_seen':>20}")
     for s in st["services"]:
         seen = time.strftime("%H:%M:%S", time.localtime(s["last_seen"])) \
             if s["last_seen"] else "-"
+        target = s.get("target_quota")
         lines.append(f"{s['name']:<10}{s['actual_quota']:>7}"
-                     f"{('yes' if s['online'] else 'NO'):>9}{seen:>22}")
+                     f"{(target if target is not None else '-'):>7}"
+                     f"{('yes' if s['online'] else 'NO'):>9}{seen:>20}")
     lines.append("-" * 68)
     if st["batches"]:
         lines.append("batches:")
@@ -94,8 +108,12 @@ def main() -> int:
     sub = ap.add_subparsers(dest="cmd", required=True)
     sub.add_parser("status")
     sub.add_parser("events")
-    p_q = sub.add_parser("quota", help="assign initial quota from JSON file")
+    p_q = sub.add_parser("quota", help="assign initial quota from JSON file; "
+                                        "mid-release this submits a same-total retarget")
     p_q.add_argument("file")
+    p_rt = sub.add_parser("retarget", help="submit a mid-flight new target JSON file "
+                                            "(same total; alias of quota during a release)")
+    p_rt.add_argument("file")
     p_r = sub.add_parser("release", help="submit a versioned release plan JSON file")
     p_r.add_argument("file")
     sub.add_parser("pause")
@@ -109,10 +127,10 @@ def main() -> int:
             print(render_status(client.status()))
         elif args.cmd == "events":
             _print(client.events())
-        elif args.cmd == "quota":
+        elif args.cmd in ("quota", "retarget"):
             with open(args.file, encoding="utf-8") as fh:
                 data = json.load(fh)
-            _print(client.assign_quota(data["assignment"]))
+            _print(client.assign_quota(data["assignment"], data.get("version")))
         elif args.cmd == "release":
             with open(args.file, encoding="utf-8") as fh:
                 data = json.load(fh)

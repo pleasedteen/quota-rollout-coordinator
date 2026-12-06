@@ -162,6 +162,189 @@ class CoordinatorTest(unittest.TestCase):
         self.assertEqual(st["batches"][0]["total"], 2)
         reopened.close()
 
+    # ------------------------------------------------------------ retargeting
+    def _drive_to_inflight(self, donor="svc-a"):
+        """Issue the next directive for donor and surrender one owned slot."""
+        d = self.c.pull_directives(donor)
+        rel = d["releases"][0]
+        slot = self.c._db.execute(
+            "SELECT slot_id FROM slots WHERE owner=?", (donor,)
+        ).fetchall()[0]["slot_id"]
+        self.c.release_slot(donor, rel["transfer_id"], slot)
+        return rel["transfer_id"], slot
+
+    def test_retarget_preserves_inflight_and_converges_to_new_target(self):
+        self.c.submit_release("v-old", [
+            [{"from": "svc-a", "to": "svc-b", "amount": 3}],
+        ])
+        self._settle("svc-a", "svc-b")  # one old transfer fully settled
+        t2_id, slot2 = self._drive_to_inflight("svc-a")  # second is floating
+
+        out = self.c.assign_initial_quota(
+            {"svc-a": 3, "svc-b": 5, "svc-c": 4}, version="v-new")
+        self.assertTrue(out["retargeted"])
+        self.assertEqual(out["preserved"], 1)
+        self.assertEqual(out["replanned"], 2)
+        self.assertEqual(out["target"],
+                         {"svc-a": 3, "svc-b": 5, "svc-c": 4})
+
+        st = self.c.status()
+        self.assertEqual(st["release_state"], ACTIVE)
+        self.assertEqual(st["release"]["version"], "v-new")
+        self.assertEqual(st["target"],
+                         {"svc-a": 3, "svc-b": 5, "svc-c": 4})
+        rows = {t["transfer_id"]: t for t in st["transfers"]}
+        # the already-surrendered handover keeps its identity and slot
+        self.assertEqual(rows[t2_id]["state"], IN_FLIGHT)
+        self.assertEqual(rows[t2_id]["slot_id"], slot2)
+        # old pending third unit was recomputed away
+        self.assertEqual(len(st["transfers"]), 3)  # 1 carried + 2 new
+        self.assertLessEqual(len(st["floating_slots"]), 1)
+
+        # settled first by its original recipient
+        self.c.claim_slot("svc-b", t2_id, slot2)
+        # residual moves were recomputed from the projected allocation
+        self._settle("svc-a", "svc-c")
+        self._settle("svc-b", "svc-c")
+        st = self.c.status()
+        self.assertEqual(st["release_state"], COMPLETED)
+        owners = {s["name"]: s["actual_quota"] for s in st["services"]}
+        self.assertEqual(owners, {"svc-a": 3, "svc-b": 5, "svc-c": 4})
+        self.assertEqual(sum(owners.values()), 12)
+        self.assertEqual(st["floating_slots"], [])
+
+    def test_retarget_recomputes_unsurrendered_releasing(self):
+        self.c.submit_release("v1", [
+            [{"from": "svc-a", "to": "svc-b", "amount": 2}],
+        ])
+        d = self.c.pull_directives("svc-a")  # directive issued, no surrender
+        old_id = d["releases"][0]["transfer_id"]
+        self.assertEqual(
+            self.c.status()["transfers"][0]["state"], "releasing")
+
+        out = self.c.retarget({"svc-a": 5, "svc-b": 3, "svc-c": 4},
+                              version="v2")
+        self.assertEqual(out["cancelled"], 1)
+        self.assertEqual(out["preserved"], 0)
+        self.assertEqual(out["replanned"], 2)
+        ids = {t["transfer_id"] for t in self.c.status()["transfers"]}
+        self.assertNotIn(old_id, ids)
+        # a late ack for the cancelled directive is a clean 404, and the
+        # coordinator-side ownership never changed for the unsurrendered slot
+        with self.assertRaises(ApiError) as cm:
+            self.c.release_slot("svc-a", old_id, "late-slot")
+        self.assertEqual(cm.exception.status, 404)
+        self.assertEqual(self.c.owner_counts(),
+                         {"svc-a": 6, "svc-b": 4, "svc-c": 2})
+
+        self._settle("svc-a", "svc-c")
+        self._settle("svc-b", "svc-c")
+        st = self.c.status()
+        self.assertEqual(st["release_state"], COMPLETED)
+        owners = {s["name"]: s["actual_quota"] for s in st["services"]}
+        self.assertEqual(owners, {"svc-a": 5, "svc-b": 3, "svc-c": 4})
+
+    def test_retarget_requires_same_total(self):
+        self.c.submit_release("v1", [
+            [{"from": "svc-a", "to": "svc-b", "amount": 2}],
+        ])
+        with self.assertRaises(ApiError):
+            self.c.retarget({"svc-a": 5, "svc-b": 4, "svc-c": 2})  # total 11
+        st = self.c.status()
+        self.assertEqual(st["release_state"], ACTIVE)
+        self.assertEqual(len(st["transfers"]), 2)
+        # the rejected retarget must not have replaced the old target vector
+        self.assertEqual(st["target"],
+                         {"svc-a": 4, "svc-b": 6, "svc-c": 2})
+
+    def test_retarget_while_paused_keeps_paused(self):
+        self.c.submit_release("v1", [
+            [{"from": "svc-a", "to": "svc-b", "amount": 2}],
+        ])
+        self.c.pause()
+        out = self.c.retarget({"svc-a": 5, "svc-b": 4, "svc-c": 3},
+                              version="v-paused")
+        self.assertEqual(out["state"], PAUSED)
+        d = self.c.pull_directives("svc-a")
+        self.assertEqual(d["releases"], [])  # no new issue while paused
+        self.assertEqual(d["targets"]["svc-c"], 3)
+        self.c.resume()
+        self._settle("svc-a", "svc-c")
+        st = self.c.status()
+        self.assertEqual(st["release_state"], COMPLETED)
+        owners = {s["name"]: s["actual_quota"] for s in st["services"]}
+        self.assertEqual(owners, {"svc-a": 5, "svc-b": 4, "svc-c": 3})
+
+    def test_retarget_persists_across_coordinator_reopen(self):
+        self.c.submit_release("v-old", [
+            [{"from": "svc-a", "to": "svc-b", "amount": 3}],
+        ])
+        self._settle("svc-a", "svc-b")
+        t2_id, slot2 = self._drive_to_inflight("svc-a")
+        self.c.retarget({"svc-a": 3, "svc-b": 5, "svc-c": 4}, version="v-last")
+        self.c.close()
+
+        reopened = CoordinatorStore(self.db)
+        self.assertEqual(reopened.release_state(), ACTIVE)
+        st = reopened.status()
+        self.assertEqual(st["target"],
+                         {"svc-a": 3, "svc-b": 5, "svc-c": 4})
+        self.assertEqual(st["release"]["version"], "v-last")
+        live = [t for t in st["transfers"] if t["state"] == IN_FLIGHT]
+        self.assertEqual(len(live), 1)
+        self.assertEqual(live[0]["transfer_id"], t2_id)
+        self.assertEqual(live[0]["slot_id"], slot2)
+
+        reopened.claim_slot("svc-b", t2_id, slot2)
+        self._settle_reopened(reopened, "svc-a", "svc-c")
+        self._settle_reopened(reopened, "svc-b", "svc-c")
+        st = reopened.status()
+        self.assertEqual(st["release_state"], COMPLETED)
+        owners = {s["name"]: s["actual_quota"] for s in st["services"]}
+        self.assertEqual(owners, {"svc-a": 3, "svc-b": 5, "svc-c": 4})
+        reopened.close()
+
+    @staticmethod
+    def _settle_reopened(store: CoordinatorStore, donor: str, recipient: str):
+        d = store.pull_directives(donor)
+        rel = next(r for r in d["releases"])
+        slot = store._db.execute(
+            "SELECT slot_id FROM slots WHERE owner=?", (donor,)
+        ).fetchall()[0]["slot_id"]
+        store.release_slot(donor, rel["transfer_id"], slot)
+        slot_id = store.status()["floating_slots"][0]
+        store.claim_slot(recipient, rel["transfer_id"], slot_id)
+
+    def test_new_release_after_completion_baselines_actual_allocation(self):
+        self.c.submit_release("v1", [
+            [{"from": "svc-a", "to": "svc-b", "amount": 2}],
+        ])
+        self._settle("svc-a", "svc-b")
+        self._settle("svc-a", "svc-b")
+        self.assertEqual(self.c.status()["release_state"], COMPLETED)
+        owners = {s["name"]: s["actual_quota"]
+                  for s in self.c.status()["services"]}
+        self.assertEqual(owners, {"svc-a": 4, "svc-b": 6, "svc-c": 2})
+
+        # the next publication starts from the actual allocation, no reset
+        out = self.c.submit_release("v2-from-actual", [
+            [{"from": "svc-a", "to": "svc-c", "amount": 2}],
+        ])
+        self.assertEqual(out["target"], {"svc-a": 2, "svc-b": 6, "svc-c": 4})
+        st = self.c.status()
+        self.assertEqual(st["release_state"], ACTIVE)
+        self.assertEqual(len(st["transfers"]), 2)  # finished epoch archived
+        self.assertEqual(
+            self.c._db.execute("SELECT COUNT(*) c FROM transfer_archive")
+            .fetchone()["c"], 2)
+
+        self._settle("svc-a", "svc-c")
+        self._settle("svc-a", "svc-c")
+        st = self.c.status()
+        self.assertEqual(st["release_state"], COMPLETED)
+        owners = {s["name"]: s["actual_quota"] for s in st["services"]}
+        self.assertEqual(owners, {"svc-a": 2, "svc-b": 6, "svc-c": 4})
+
 
 class ServiceStoreTest(unittest.TestCase):
     def setUp(self):
@@ -217,6 +400,41 @@ class ServiceStoreTest(unittest.TestCase):
         self.assertEqual(self.s.status()["actual_quota"], 4)
         job = self.s.accept_job(duration=10)
         self.assertTrue(job["slot_id"])
+
+    def test_target_cap_stops_intake_at_target(self):
+        # setUp owns 3 slots and no target has been synced yet
+        self.assertEqual(self.s.available_for_jobs(), 3)
+        self.s.set_target_quota(3)
+        self.assertEqual(self.s.available_for_jobs(), 3)
+        for _ in range(3):
+            self.s.accept_job(duration=10)
+        self.assertEqual(self.s.status()["occupied"], 3)
+        self.assertEqual(self.s.available_for_jobs(), 0)
+        with self.assertRaises(ApiError):
+            self.s.accept_job(duration=10)  # reached target: stop intake
+        # clearing the target (coordinator reset) restores slot-only admission
+        self.s.set_target_quota(None)
+        jobs = [j["job_id"] for j in self.s.list_jobs() if j["state"] == "active"]
+        self.s.complete_job(jobs[0])
+        self.assertEqual(self.s.available_for_jobs(), 1)
+
+    def test_upscale_uses_slots_only_after_they_arrive(self):
+        self.s.set_target_quota(4)  # target above the 3 locally owned slots
+        self.assertEqual(self.s.available_for_jobs(), 3)  # actual slots bind
+        for _ in range(3):
+            self.s.accept_job(duration=10)  # fill all currently owned
+        self.assertEqual(self.s.available_for_jobs(), 0)
+        # the fourth slot is still in transit: nothing new can be admitted
+        with self.assertRaises(ApiError):
+            self.s.accept_job(duration=10)
+        self.s.upsert_directive("claim", "c-new", {"slot_id": "incoming-1"})
+        self.s.accept_claimed_slot("c-new", "incoming-1")
+        st = self.s.status()
+        self.assertEqual(st["actual_quota"], 4)
+        self.assertEqual(st["available_for_jobs"], 1)
+        job = self.s.accept_job(duration=10)  # the arrived slot takes work
+        self.assertEqual(job["slot_id"], "incoming-1")
+        self.assertEqual(self.s.available_for_jobs(), 0)
 
 
 if __name__ == "__main__":

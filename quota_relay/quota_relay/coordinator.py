@@ -22,7 +22,8 @@ class CoordinatorNode:
             ("GET", "/status"): lambda p: self.store.status(),
             ("GET", "/events"): lambda p: self.store.events(int(p.get("limit", 50))),
             # operator / CLI routes
-            ("POST", "/admin/quota"): lambda p: self.store.assign_initial_quota(p["assignment"]),
+            ("POST", "/admin/quota"): lambda p: self.store.assign_initial_quota(
+                p["assignment"], p.get("version")),
             ("POST", "/admin/reset"): lambda p: self.store.reset(),
             ("POST", "/admin/release"): lambda p: self.store.submit_release(
                 p["version"], p["batches"]),

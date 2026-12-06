@@ -91,6 +91,11 @@ class ServiceNode:
         data = request("POST", f"{self.coordinator_url}/sync",
                        {"name": self.name}, timeout=3.0)
 
+        # 0) learn the latest target for this service (last submitted target
+        #    wins, including mid-flight retargets); persisted locally so the
+        #    intake cap keeps working while the coordinator is unreachable
+        self.store.set_target_quota((data.get("targets") or {}).get(self.name))
+
         # 1) reconcile owned slots against the coordinator's authoritative set.
         #    Slots tied to an unfinished local release directive are kept even if
         #    the coordinator has already taken ownership (in-flight handover).

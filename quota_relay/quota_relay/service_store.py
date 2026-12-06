@@ -9,7 +9,11 @@ Slot rule implemented here:
   * a slot is either ``idle`` or ``busy`` (held by an active job);
   * jobs occupy a slot from acceptance until completion;
   * a donor only surrenders idle slots; enough idle slots are always reserved
-    for outstanding release directives, so handover never starves.
+    for outstanding release directives, so handover never starves;
+  * intake is additionally capped by the coordinator-published target quota:
+    a service never runs more concurrent jobs than its target, while an
+    upscale side can only use slots it actually owns (incoming slots arrive
+    via claim and become usable only after they land locally).
 """
 from __future__ import annotations
 
@@ -82,6 +86,23 @@ class ServiceStore:
             "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
             (key, json.dumps(value, ensure_ascii=False)),
         )
+
+    # ------------------------------------------------------------- target quota
+    def set_target_quota(self, target: Optional[int]) -> None:
+        """Persist the latest coordinator target for this service.
+
+        ``None`` clears the cap (e.g. after a coordinator reset); the slot
+        and directive reservation rules still apply on their own.
+        """
+        with self._lock:
+            if target is None:
+                self._db.execute("DELETE FROM meta WHERE key='target_quota'")
+            else:
+                self._set_meta("target_quota", int(target))
+
+    def target_quota(self) -> Optional[int]:
+        value = self._get_meta("target_quota")
+        return int(value) if value is not None else None
 
     # ------------------------------------------------------------- coordinator
     def apply_owned_slot(self, slot_id: str) -> None:
@@ -183,12 +204,28 @@ class ServiceStore:
         ).fetchone()["c"]
 
     def available_for_jobs(self) -> int:
-        """Idle slots reserved for pending releases cannot take new work."""
+        """Slots usable for new work right now.
+
+        Three bounds combine:
+          * only locally ``idle`` slots exist at all (slots still in transit to
+            an upscale service are not here yet, so they cannot be used early);
+          * idle slots reserved by an outstanding pending release directive are
+            kept for the handover;
+          * the published target caps concurrent jobs: once ``busy`` reaches
+            the target, intake stops even if extra owned slots exist (this is
+            what lets a downscale service drain excess slots without new work
+            piling on top).
+        """
         idle = self._count("status='idle'")
         reserved = self._db.execute(
             "SELECT COUNT(*) c FROM directives WHERE kind='release' AND state='pending'"
         ).fetchone()["c"]
-        return max(0, idle - reserved)
+        available = max(0, idle - reserved)
+        target = self.target_quota()
+        if target is not None:
+            busy = self._count("status='busy'")
+            available = min(available, max(0, target - busy))
+        return available
 
     def accept_job(self, duration: float = 3.0) -> dict:
         with self._lock:
@@ -265,6 +302,7 @@ class ServiceStore:
                 "service": self.name,
                 "coordinator_url": self.coordinator_url,
                 "actual_quota": total,
+                "target_quota": self.target_quota(),
                 "occupied": busy,
                 "idle": total - busy,
                 "available_for_jobs": self.available_for_jobs(),
