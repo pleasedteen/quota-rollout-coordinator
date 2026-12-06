@@ -162,6 +162,30 @@ class CoordinatorTest(unittest.TestCase):
         self.assertEqual(st["batches"][0]["total"], 2)
         reopened.close()
 
+    def test_release_and_claim_acks_are_idempotent(self):
+        """A retried release/claim (lost response) must not double-apply."""
+        self.c.submit_release("v1", [
+            [{"from": "svc-a", "to": "svc-b", "amount": 1}],
+        ])
+        d = self.c.pull_directives("svc-a")
+        tid = d["releases"][0]["transfer_id"]
+        slot = self.c._db.execute(
+            "SELECT slot_id FROM slots WHERE owner='svc-a'").fetchall()[0]["slot_id"]
+        self.c.release_slot("svc-a", tid, slot)
+        # retry the same release: no second slot is removed, state unchanged
+        self.assertEqual(self.c.release_slot("svc-a", tid, slot)["state"], IN_FLIGHT)
+        st = self.c.status()
+        self.assertEqual(len(st["floating_slots"]), 1)
+        self.assertEqual(sum(self.c.owner_counts().values()), 11)  # donor down 1
+        self.c.claim_slot("svc-b", tid, st["floating_slots"][0])
+        # retry the same claim: ownership inserted exactly once
+        self.c.claim_slot("svc-b", tid, st["floating_slots"][0])
+        st = self.c.status()
+        owners = {s["name"]: s["actual_quota"] for s in st["services"]}
+        self.assertEqual(owners, {"svc-a": 5, "svc-b": 5, "svc-c": 2})
+        self.assertEqual(sum(owners.values()), 12)
+        self.assertEqual(st["release_state"], COMPLETED)
+
 
 class ServiceStoreTest(unittest.TestCase):
     def setUp(self):
@@ -217,6 +241,27 @@ class ServiceStoreTest(unittest.TestCase):
         self.assertEqual(self.s.status()["actual_quota"], 4)
         job = self.s.accept_job(duration=10)
         self.assertTrue(job["slot_id"])
+
+    def test_reconcile_does_not_reopen_a_surrendered_slot(self):
+        # donor removed the slot locally but the coordinator ack was lost, so
+        # the coordinator still lists the slot as ours. It must not come back.
+        self.s.upsert_directive("release", "t1", {"recipient": "svc-b", "amount": 1})
+        slot = self.s.surrender_one("t1")
+        self.assertIsNotNone(slot)
+        granted = {"s0", "s1", "s2"}  # coordinator still thinks we own all three
+        locked = {r["slot_id"] for r in self.s.pending_directives("release")}
+        self.s.reconcile_owned_slots(granted, locked)
+        self.assertEqual(self.s.status()["actual_quota"], 2)
+        self.assertEqual(self.s.surrender_one("t1"), slot)  # retry stays idempotent
+
+    def test_claim_stays_retryable_until_confirmed(self):
+        self.s.upsert_directive("claim", "c1", {"slot_id": "floating-1"})
+        self.s.accept_claimed_slot("c1", "floating-1")
+        pending = self.s.pending_directives("claim")
+        self.assertEqual(len(pending), 1)  # still retryable if the ack was lost
+        self.assertEqual(pending[0]["state"], "surrendered")
+        self.s.claim_confirmed("c1")
+        self.assertEqual(self.s.pending_directives("claim"), [])
 
 
 if __name__ == "__main__":

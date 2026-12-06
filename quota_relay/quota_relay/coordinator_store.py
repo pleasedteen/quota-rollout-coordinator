@@ -94,6 +94,25 @@ class CoordinatorStore:
         with self._lock:
             self._db.close()
 
+    def _atomic(self, fn):
+        """Run ``fn`` inside one IMMEDIATE transaction so a crash mid-handover
+        never leaves the coordinator with a half-applied state.
+
+        The slot delete/insert and the transfer state update must land together:
+        otherwise a restart can see a slot removed from the donor but the
+        transfer still ``releasing`` (or a slot inserted for a recipient while
+        the transfer is not yet ``done``), which would strand the batch gate.
+        """
+        with self._lock:
+            self._db.execute("BEGIN IMMEDIATE")
+            try:
+                result = fn()
+            except BaseException:
+                self._db.execute("ROLLBACK")
+                raise
+            self._db.execute("COMMIT")
+            return result
+
     # ------------------------------------------------------------------ meta
     def _get_meta(self, key: str, default: Any = None) -> Any:
         row = self._db.execute("SELECT value FROM meta WHERE key=?", (key,)).fetchone()
@@ -162,20 +181,28 @@ class CoordinatorStore:
                     f"total quota is fixed at {self.total_quota()}, got {total}"
                 )
 
-            self._db.execute("DELETE FROM slots")
             slot_rows = []
             for svc, amount in assignment.items():
                 for _ in range(amount):
                     slot_rows.append((f"slot-{uuid.uuid4().hex[:10]}", svc))
-            self._db.executemany("INSERT INTO slots(slot_id,owner) VALUES(?,?)", slot_rows)
-            self._set_meta("total_quota", total)
-            self._set_meta(
-                "baseline_quota",
-                {svc: assignment.get(svc, 0) for svc in known},
-            )
-            if state == ROLLED_BACK:
-                self._set_meta("release_state", IDLE)
-            self._event("initial_quota", {"assignment": assignment, "total": total})
+
+            def apply() -> None:
+                # slot set and quota metadata must switch together, otherwise
+                # a crash can leave the fixed-total meta with a partial slot set
+                self._db.execute("DELETE FROM slots")
+                self._db.executemany(
+                    "INSERT INTO slots(slot_id,owner) VALUES(?,?)", slot_rows)
+                self._set_meta("total_quota", total)
+                self._set_meta(
+                    "baseline_quota",
+                    {svc: assignment.get(svc, 0) for svc in known},
+                )
+                if state == ROLLED_BACK:
+                    self._set_meta("release_state", IDLE)
+                self._event("initial_quota",
+                            {"assignment": assignment, "total": total})
+
+            self._atomic(apply)
             return {"total": total, "assignment": assignment}
 
     # ------------------------------------------------------------- release plan
@@ -186,13 +213,16 @@ class CoordinatorStore:
         local directives and reconcile the freshly assigned slot set.
         """
         with self._lock:
-            self._db.execute("DELETE FROM transfers")
-            self._db.execute("DELETE FROM slots")
-            self._db.execute("DROP TABLE IF EXISTS transfer_archive")
-            self._set_meta("release_state", IDLE)
-            self._set_meta("current_release", None)
-            self._set_meta("rollback_mode", False)
-            self._event("reset", {})
+            def apply() -> None:
+                self._db.execute("DELETE FROM transfers")
+                self._db.execute("DELETE FROM slots")
+                self._db.execute("DROP TABLE IF EXISTS transfer_archive")
+                self._set_meta("release_state", IDLE)
+                self._set_meta("current_release", None)
+                self._set_meta("rollback_mode", False)
+                self._event("reset", {})
+
+            self._atomic(apply)
             return {"state": IDLE}
 
     def submit_release(self, version: str, batches: list[list[dict]]) -> dict:
@@ -246,20 +276,24 @@ class CoordinatorStore:
                         f"net {net}"
                     )
 
-            self._db.executemany(
-                "INSERT INTO transfers(transfer_id,item_id,release_id,batch_index,seq,"
-                "donor,recipient,amount,state,is_rollback,slot_id,created_at,updated_at) "
-                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                rows,
-            )
-            self._set_meta(
-                "current_release",
-                {"release_id": release_id, "version": version,
-                 "batches": batches, "baseline": baseline, "submitted_at": now},
-            )
-            self._set_meta("release_state", ACTIVE)
-            self._event("release_submit",
-                        {"release_id": release_id, "version": version, "batches": batches})
+            def apply() -> None:
+                self._db.executemany(
+                    "INSERT INTO transfers(transfer_id,item_id,release_id,batch_index,seq,"
+                    "donor,recipient,amount,state,is_rollback,slot_id,created_at,updated_at) "
+                    "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    rows,
+                )
+                self._set_meta(
+                    "current_release",
+                    {"release_id": release_id, "version": version,
+                     "batches": batches, "baseline": baseline, "submitted_at": now},
+                )
+                self._set_meta("release_state", ACTIVE)
+                self._event("release_submit",
+                            {"release_id": release_id, "version": version,
+                             "batches": batches})
+
+            self._atomic(apply)
             return {"release_id": release_id, "version": version, "transfers": len(rows)}
 
     def pause(self) -> dict:
@@ -310,13 +344,6 @@ class CoordinatorStore:
                 self._event("rollback_complete", {"note": "no completed transfers"})
                 return {"state": ROLLED_BACK, "new_transfers": 0}
 
-            # archive the original plan rows, then rebuild reversed batches
-            self._db.execute(
-                "CREATE TABLE IF NOT EXISTS transfer_archive AS SELECT * FROM transfers WHERE 0"
-            )
-            self._db.execute("INSERT INTO transfer_archive SELECT * FROM transfers")
-            self._db.execute("DELETE FROM transfers")
-
             now = time.time()
             new_rows = []
             # reverse each original batch as one rollback batch, latest batch first;
@@ -337,16 +364,28 @@ class CoordinatorStore:
                          PENDING, 1, None, now, now)
                     )
                     seq += 1
-            self._db.executemany(
-                "INSERT INTO transfers(transfer_id,item_id,release_id,batch_index,seq,"
-                "donor,recipient,amount,state,is_rollback,slot_id,created_at,updated_at) "
-                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                new_rows,
-            )
-            self._set_meta("release_state", ACTIVE)
-            self._set_meta("rollback_mode", True)
-            self._event("rollback_start",
-                        {"release": rel["version"], "new_transfers": len(new_rows)})
+
+            def apply() -> None:
+                # archive + rebuild + state flip in one transaction: a crash here
+                # must not leave the original plan half-archived and half-deleted
+                self._db.execute(
+                    "CREATE TABLE IF NOT EXISTS transfer_archive "
+                    "AS SELECT * FROM transfers WHERE 0"
+                )
+                self._db.execute("INSERT INTO transfer_archive SELECT * FROM transfers")
+                self._db.execute("DELETE FROM transfers")
+                self._db.executemany(
+                    "INSERT INTO transfers(transfer_id,item_id,release_id,batch_index,seq,"
+                    "donor,recipient,amount,state,is_rollback,slot_id,created_at,updated_at) "
+                    "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    new_rows,
+                )
+                self._set_meta("release_state", ACTIVE)
+                self._set_meta("rollback_mode", True)
+                self._event("rollback_start",
+                            {"release": rel["version"], "new_transfers": len(new_rows)})
+
+            self._atomic(apply)
             return {"state": ACTIVE, "new_transfers": len(new_rows)}
 
     # --------------------------------------------------------- service-facing API
@@ -464,14 +503,19 @@ class CoordinatorStore:
             ).fetchone()["c"]
             if others:
                 raise ApiError("another handover is already in progress")
-            self._db.execute("DELETE FROM slots WHERE slot_id=?", (slot_id,))
-            self._db.execute(
-                "UPDATE transfers SET state=?,slot_id=?,updated_at=? WHERE transfer_id=?",
-                (IN_FLIGHT, slot_id, time.time(), transfer_id),
-            )
-            self._event("slot_released",
-                        {"transfer_id": transfer_id, "slot_id": slot_id,
-                         "donor": service, "recipient": t["recipient"]})
+
+            def apply() -> None:
+                self._db.execute("DELETE FROM slots WHERE slot_id=?", (slot_id,))
+                self._db.execute(
+                    "UPDATE transfers SET state=?,slot_id=?,updated_at=? "
+                    "WHERE transfer_id=?",
+                    (IN_FLIGHT, slot_id, time.time(), transfer_id),
+                )
+                self._event("slot_released",
+                            {"transfer_id": transfer_id, "slot_id": slot_id,
+                             "donor": service, "recipient": t["recipient"]})
+
+            self._atomic(apply)
             return {"ok": True, "state": IN_FLIGHT}
 
     def claim_slot(self, service: str, transfer_id: str, slot_id: str) -> dict:
@@ -494,17 +538,21 @@ class CoordinatorStore:
                 "SELECT 1 FROM slots WHERE slot_id=?", (slot_id,)
             ).fetchone():
                 raise ApiError("slot already owned")
-            self._db.execute(
-                "INSERT INTO slots(slot_id,owner) VALUES(?,?)", (slot_id, service)
-            )
-            self._db.execute(
-                "UPDATE transfers SET state=?,updated_at=? WHERE transfer_id=?",
-                (DONE, time.time(), transfer_id),
-            )
-            self._event("slot_claimed",
-                        {"transfer_id": transfer_id, "slot_id": slot_id,
-                         "recipient": service})
-            self._maybe_complete()
+
+            def apply() -> None:
+                self._db.execute(
+                    "INSERT INTO slots(slot_id,owner) VALUES(?,?)", (slot_id, service)
+                )
+                self._db.execute(
+                    "UPDATE transfers SET state=?,updated_at=? WHERE transfer_id=?",
+                    (DONE, time.time(), transfer_id),
+                )
+                self._event("slot_claimed",
+                            {"transfer_id": transfer_id, "slot_id": slot_id,
+                             "recipient": service})
+                self._maybe_complete()
+
+            self._atomic(apply)
             return {"ok": True, "state": DONE}
 
     def _maybe_complete(self) -> None:

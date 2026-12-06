@@ -92,10 +92,15 @@ class ServiceNode:
                        {"name": self.name}, timeout=3.0)
 
         # 1) reconcile owned slots against the coordinator's authoritative set.
-        #    Slots tied to an unfinished local release directive are kept even if
-        #    the coordinator has already taken ownership (in-flight handover).
+        #    Slots tied to any unfinished local directive are kept even if the
+        #    coordinator has already taken ownership (in-flight handover) or has
+        #    not yet applied our claim ack. The reserved-set is computed from
+        #    both kinds so a locally acquired claim slot is never reaped before
+        #    the coordinator confirms it.
         locked = {
-            r["slot_id"] for r in self.store.pending_directives("release")
+            r["slot_id"] for r in
+            self.store.pending_directives("release")
+            + self.store.pending_directives("claim")
             if r["slot_id"]
         }
         self.store.reconcile_owned_slots(
@@ -126,6 +131,11 @@ class ServiceNode:
                          "slot_id": slot_id}, timeout=3.0)
             except ApiError as exc:
                 self._handle_ack_error("claim", d["transfer_id"], exc)
+            else:
+                # only retire the directive once the coordinator confirms the
+                # slot is ours; if the response was lost, the next sync sees the
+                # transfer still in flight and retries this idempotent claim
+                self.store.claim_confirmed(d["transfer_id"])
 
         # 4) releases: only idle slots can be surrendered
         for d in self.store.pending_directives("release"):

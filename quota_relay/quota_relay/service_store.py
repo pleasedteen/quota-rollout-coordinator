@@ -72,6 +72,24 @@ class ServiceStore:
         with self._lock:
             self._db.close()
 
+    def _atomic(self, fn):
+        """Run ``fn`` in one IMMEDIATE transaction.
+
+        Local slot/job/directive changes must be all-or-nothing: if the
+        process dies between e.g. "delete the surrendered slot" and "mark the
+        directive surrendered", a restart could otherwise re-admit a slot that
+        the coordinator already treats as handed over.
+        """
+        with self._lock:
+            self._db.execute("BEGIN IMMEDIATE")
+            try:
+                result = fn()
+            except BaseException:
+                self._db.execute("ROLLBACK")
+                raise
+            self._db.execute("COMMIT")
+            return result
+
     def _get_meta(self, key: str, default: Any = None) -> Any:
         row = self._db.execute("SELECT value FROM meta WHERE key=?", (key,)).fetchone()
         return json.loads(row["value"]) if row else default
@@ -98,22 +116,30 @@ class ServiceStore:
         """Make the local slot set match the coordinator's authoritative set.
 
         ``locked`` slots belong to release directives that have already been
-        surrendered locally but are not yet confirmed settled; they must be
-        retained until the coordinator reports the transfer as done.
+        surrendered locally but are not yet confirmed settled; they are never
+        re-admitted even if the coordinator still lists them as ours.
+
+        This is deliberately *subtractive-first*: a slot that is already gone
+        locally but still listed by the coordinator must NOT come back. That
+        happens when the donor deleted the slot and the release ack was lost
+        before the coordinator applied it -- the slot is really in flight, so
+        re-admitting it would let the donor take work on a slot it has already
+        given away (and retry the same surrender). We only ever add a
+        coordinator slot when it is not a reserved handover slot.
         """
         with self._lock:
             local = {r["slot_id"] for r in
                      self._db.execute("SELECT slot_id FROM slots")}
-            for missing in authoritative - local:
-                self._db.execute(
-                    "INSERT OR IGNORE INTO slots(slot_id,status,grant_seq) "
-                    "VALUES(?,'idle',NULL)", (missing,))
             for stale in local - authoritative - locked:
                 # a stale slot is always idle: busy ones carry active jobs and
                 # the coordinator cannot have taken them without a directive
                 self._db.execute(
                     "DELETE FROM slots WHERE slot_id=? AND status='idle'",
                     (stale,))
+            for missing in authoritative - local - locked:
+                self._db.execute(
+                    "INSERT OR IGNORE INTO slots(slot_id,status,grant_seq) "
+                    "VALUES(?,'idle',NULL)", (missing,))
 
     def directive_payload(self, transfer_id: str) -> dict:
         row = self._db.execute(
@@ -139,11 +165,12 @@ class ServiceStore:
         ))
 
     def mark_directive(self, transfer_id: str, state: str, slot_id: Optional[str] = None) -> None:
-        self._db.execute(
-            "UPDATE directives SET state=?,slot_id=COALESCE(?,slot_id),updated_at=? "
-            "WHERE transfer_id=?",
-            (state, slot_id, time.time(), transfer_id),
-        )
+        with self._lock:
+            self._db.execute(
+                "UPDATE directives SET state=?,slot_id=COALESCE(?,slot_id),updated_at=? "
+                "WHERE transfer_id=?",
+                (state, slot_id, time.time(), transfer_id),
+            )
 
     # ------------------------------------------------------------ slot handover
     def surrender_one(self, transfer_id: str) -> Optional[str]:
@@ -162,19 +189,36 @@ class ServiceStore:
             if row is None:
                 return None  # no free slot yet; keep working, retry later
             slot_id = row["slot_id"]
-            self._db.execute("DELETE FROM slots WHERE slot_id=?", (slot_id,))
-            self.mark_directive(transfer_id, "surrendered", slot_id)
+
+            def apply() -> None:
+                self._db.execute("DELETE FROM slots WHERE slot_id=?", (slot_id,))
+                self.mark_directive(transfer_id, "surrendered", slot_id)
+
+            self._atomic(apply)
             return slot_id
 
     def accept_claimed_slot(self, transfer_id: str, slot_id: str) -> None:
-        """Register a slot claimed from the coordinator (priority handover)."""
+        """Register a slot claimed from the coordinator (priority handover).
+
+        The directive moves to ``surrendered`` (still retryable) rather than
+        ``done``: the coordinator only retires it once its ack confirms the
+        recipient really owns the slot, so a lost claim response is retried on
+        the next sync instead of silently stranding an ``in_flight`` transfer.
+        """
         with self._lock:
-            self._db.execute(
-                "INSERT OR IGNORE INTO slots(slot_id,status,grant_seq) "
-                "VALUES(?,'idle',NULL)",
-                (slot_id,),
-            )
-            self.mark_directive(transfer_id, "done", slot_id)
+            def apply() -> None:
+                self._db.execute(
+                    "INSERT OR IGNORE INTO slots(slot_id,status,grant_seq) "
+                    "VALUES(?,'idle',NULL)",
+                    (slot_id,),
+                )
+                self.mark_directive(transfer_id, "surrendered", slot_id)
+
+            self._atomic(apply)
+
+    def claim_confirmed(self, transfer_id: str) -> None:
+        """Coordinator confirmed the claim; retire the local directive."""
+        self.mark_directive(transfer_id, "done")
 
     # ------------------------------------------------------------------- jobs
     def _count(self, where: str = "1=1", *args: Any) -> int:
@@ -200,14 +244,20 @@ class ServiceStore:
             slot_id = row["slot_id"]
             now = time.time()
             job_id = f"job-{uuid.uuid4().hex[:8]}"
-            self._db.execute(
-                "UPDATE slots SET status='busy' WHERE slot_id=?", (slot_id,)
-            )
-            self._db.execute(
-                "INSERT INTO jobs(job_id,slot_id,duration,created_at,deadline,state) "
-                "VALUES(?,?,?,?,?,'active')",
-                (job_id, slot_id, duration, now, now + duration),
-            )
+
+            def apply() -> None:
+                # slot occupancy and job row land together; a crash in between
+                # would otherwise strand a busy slot with no active job
+                self._db.execute(
+                    "UPDATE slots SET status='busy' WHERE slot_id=?", (slot_id,)
+                )
+                self._db.execute(
+                    "INSERT INTO jobs(job_id,slot_id,duration,created_at,deadline,state) "
+                    "VALUES(?,?,?,?,?,'active')",
+                    (job_id, slot_id, duration, now, now + duration),
+                )
+
+            self._atomic(apply)
             return {"job_id": job_id, "slot_id": slot_id,
                     "duration": duration, "deadline": now + duration}
 
@@ -220,14 +270,19 @@ class ServiceStore:
                 raise ApiError("unknown job", status=404)
             if job["state"] == "done":
                 return {"job_id": job_id, "state": "done"}
-            self._db.execute(
-                "UPDATE jobs SET state='done',done_at=? WHERE job_id=?",
-                (time.time(), job_id),
-            )
-            self._db.execute(
-                "UPDATE slots SET status='idle' WHERE slot_id=?", (job["slot_id"],)
-            )
-            return {"job_id": job_id, "state": "done", "slot_id": job["slot_id"]}
+            slot_id = job["slot_id"]
+
+            def apply() -> None:
+                self._db.execute(
+                    "UPDATE jobs SET state='done',done_at=? WHERE job_id=?",
+                    (time.time(), job_id),
+                )
+                self._db.execute(
+                    "UPDATE slots SET status='idle' WHERE slot_id=?", (slot_id,)
+                )
+
+            self._atomic(apply)
+            return {"job_id": job_id, "state": "done", "slot_id": slot_id}
 
     def tick(self) -> int:
         """Auto-complete jobs whose deadline passed. Returns number completed."""
@@ -237,14 +292,21 @@ class ServiceStore:
                 "SELECT job_id,slot_id FROM jobs WHERE state='active' AND deadline<=?",
                 (now,),
             ).fetchall()
-            for r in rows:
-                self._db.execute(
-                    "UPDATE jobs SET state='done',done_at=? WHERE job_id=?",
-                    (now, r["job_id"]),
-                )
-                self._db.execute(
-                    "UPDATE slots SET status='idle' WHERE slot_id=?", (r["slot_id"],)
-                )
+            if not rows:
+                return 0
+
+            def apply() -> None:
+                for r in rows:
+                    self._db.execute(
+                        "UPDATE jobs SET state='done',done_at=? WHERE job_id=?",
+                        (now, r["job_id"]),
+                    )
+                    self._db.execute(
+                        "UPDATE slots SET status='idle' WHERE slot_id=?",
+                        (r["slot_id"],),
+                    )
+
+            self._atomic(apply)
             return len(rows)
 
     # ------------------------------------------------------------------ views
